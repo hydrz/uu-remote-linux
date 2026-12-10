@@ -17,6 +17,7 @@ mod wayland;
 mod auth;
 mod assist;
 mod config;
+mod host_show;
 mod env_conf;
 mod i18n;
 mod login;
@@ -73,9 +74,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use webrtc::WebRtcSession;
-
-const DEFAULT_CLIENT_VERSION: &str = "4.45.0.4318";
-const DEFAULT_VERSION_CODE: &str = "4318";
 
 /// Set before a normal return when the host must come back in the other mode (signed in / out).
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -166,11 +164,18 @@ fn set_video_pref() -> Result<(), Box<dyn std::error::Error>> {
     let codec = match selection.codec_pref { video_select::CodecPref::Auto => "auto", video_select::CodecPref::H264 => "h264", video_select::CodecPref::H265 => "h265" };
     println!("encoder={:?} source={} codec_pref={codec} source={}", selection.encoder, video_select::encoder_source_label(selection.encoder_source), video_select::source_label(selection.codec_source));
     // Both subcommands wake the host. Encoder changes restart live desktop streams; codec changes are logged only.
-    match notify_host(libc::SIGUSR2) {
-        Ok(()) => println!("notified the running host"),
-        Err(_) => println!(
+    let notified = std::env::current_exe().is_ok_and(|exe| {
+        matches!(
+            host_show::signal(&exe, host_show::BinaryMatch::Exact, nix::sys::signal::Signal::SIGUSR2),
+            Ok(host_show::Outcome::Sent)
+        )
+    });
+    if notified {
+        println!("notified the running host");
+    } else {
+        println!(
             "host not running, or the running host is not this binary: takes effect the next time a desktop connection starts, or after restarting the service"
-        ),
+        );
     }
     if which == "set-codec" {
         println!("takes effect the next time a desktop connection starts");
@@ -178,34 +183,20 @@ fn set_video_pref() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Signal the host recorded in host.pid only when `/proc/<pid>/exe` is exactly
-/// `canonicalize(current_exe())`. A filename match is not enough: an older host
-/// has no SIGUSR2 handler, and the default action terminates the process.
-/// A replaced binary reads back as `… (deleted)` and does not match.
-fn notify_host(signal: i32) -> Result<(), ()> {
-    let pid = std::fs::read_to_string(host_pid_path())
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .filter(|p| *p > 1)
-        .ok_or(())?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| ())?;
-    let own = std::fs::canonicalize(std::env::current_exe().map_err(|_| ())?).map_err(|_| ())?;
-    if !same_host_binary(&exe, &own) {
-        return Err(());
+/// `uuremote-server set-unlock on|off`: host-side fallback unlock for viewers without auto
+/// unlock (official Windows client). No SIGUSR2: the fallback re-reads host_settings on every
+/// desktop connection, so the next connection already sees the new value.
+fn set_unlock() -> Result<(), Box<dyn std::error::Error>> {
+    let on = std::env::args().nth(2).unwrap_or_default().trim().eq_ignore_ascii_case("on");
+    if let Err(e) = system_actions::merge_save(|settings| settings.local_unlock = on) {
+        eprintln!("set-unlock: {e}");
+        std::process::exit(1);
     }
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(())
-    }
+    println!("local_unlock={on}, takes effect the next time a desktop connection starts");
+    Ok(())
 }
 
-/// `/proc/<pid>/exe` must equal the canonical path of this binary. A trailing ` (deleted)` does not match.
-fn same_host_binary(proc_exe: &std::path::Path, own: &std::path::Path) -> bool {
-    proc_exe == own
-}
-
-/// Explicit command words for set-encoder / set-codec. Empty and whitespace are illegal.
+/// Explicit command words for set-encoder / set-codec / set-unlock. Empty and whitespace are illegal.
 pub(crate) fn cli_pref_ok(which: &str, value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() { return false; }
@@ -213,19 +204,20 @@ pub(crate) fn cli_pref_ok(which: &str, value: &str) -> bool {
     match which {
         "set-encoder" => matches!(value.as_str(), "auto" | "cpu" | "vaapi" | "nvenc"),
         "set-codec" => matches!(value.as_str(), "auto" | "h264" | "h265" | "hevc"),
+        "set-unlock" => matches!(value.as_str(), "on" | "off"),
         _ => false,
     }
 }
 
-const SUBCOMMANDS: [&str; 20] = ["privacy-guard", "privacy-wallpaper", "privacy-screen-probe", "doctor", "show", "assist", "set-encoder", "set-codec", "desktop-input-probe", "virtual-audio-probe", "login", "unlock-check", "desktop-probe", "desktop-video-probe", "desktop-audio-probe", "wayland-capture",
+const SUBCOMMANDS: [&str; 21] = ["privacy-guard", "privacy-wallpaper", "privacy-screen-probe", "doctor", "show", "assist", "set-encoder", "set-codec", "set-unlock", "desktop-input-probe", "virtual-audio-probe", "login", "unlock-check", "desktop-probe", "desktop-video-probe", "desktop-audio-probe", "wayland-capture",
     "wayland-input-probe", "wayland-text-probe", "clipboard-acceptance", "portal-acceptance"];
 
-/// Unknown arguments and illegal set-encoder / set-codec values exit 2 (never start a second host).
+/// Unknown arguments and illegal set-* values exit 2 (never start a second host).
 /// help / -h / --help exit 0 so main prints usage instead of starting the host.
 pub(crate) fn reject_cli(arg: Option<&str>, argc: usize, value_ok: bool) -> Option<i32> {
     if matches!(arg, Some("help" | "-h" | "--help")) { return Some(0); }
     if arg.is_some_and(|a| !SUBCOMMANDS.contains(&a)) { return Some(2); }
-    if matches!(arg, Some("set-encoder" | "set-codec")) && (argc != 3 || !value_ok) { return Some(2); }
+    if matches!(arg, Some("set-encoder" | "set-codec" | "set-unlock")) && (argc != 3 || !value_ok) { return Some(2); }
     None
 }
 
@@ -250,6 +242,11 @@ mod cli_exit_tests {
         assert!(!super::cli_pref_ok("set-encoder", "bogus"));
         assert!(super::cli_pref_ok("set-encoder", " NVENC "));
         assert!(super::cli_pref_ok("set-codec", "hevc"));
+        assert_eq!(super::reject_cli(Some("set-unlock"), 3, super::cli_pref_ok("set-unlock", "ON")), None);
+        assert_eq!(super::reject_cli(Some("set-unlock"), 2, true), Some(2));
+        assert_eq!(super::reject_cli(Some("set-unlock"), 3, super::cli_pref_ok("set-unlock", "yes")), Some(2));
+        assert!(super::cli_pref_ok("set-unlock", " off "));
+        assert!(!super::cli_pref_ok("set-unlock", "1"));
         assert_eq!(super::reject_cli(Some("set-encoder"), 3, super::cli_pref_ok("set-encoder", "")), Some(2));
         assert_eq!(super::reject_cli(Some("set-codec"), 3, super::cli_pref_ok("set-codec", "  ")), Some(2));
     }
@@ -265,25 +262,11 @@ mod cli_exit_tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::env::set_var("UU_CONFIG", dir.join("config.json"));
             assert!(super::install_host_signals(None));
-            let pid = std::fs::read_to_string(super::host_pid_path()).unwrap();
+            let pid = std::fs::read_to_string(super::host_show::pid_path()).unwrap();
             assert_eq!(pid.trim(), std::process::id().to_string());
             std::env::remove_var("UU_CONFIG");
             let _ = std::fs::remove_dir_all(&dir);
         });
-    }
-
-    #[test]
-    fn sigusr2_requires_the_same_canonical_binary() {
-        let own = std::path::Path::new("/home/user/.local/bin/uuremote-server");
-        assert!(super::same_host_binary(own, own));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/tmp/unpack/uuremote-server"),
-            own
-        ));
-        assert!(!super::same_host_binary(
-            std::path::Path::new("/home/user/.local/bin/uuremote-server (deleted)"),
-            own
-        ));
     }
 }
 /// SIGUSR1 (`uuremote-server show`) opens the host window.
@@ -324,12 +307,11 @@ fn present_on_usr1(ui: std::sync::Arc<assist::LocalUi>) {
     let _ = install_host_signals(Some(ui));
 }
 
-fn host_pid_path() -> std::path::PathBuf { config::path().with_file_name("host.pid") }
 /// Lets `uuremote-server show` find this host service to open its window (SIGUSR1).
 fn write_host_pid() {
     use std::os::unix::fs::OpenOptionsExt;
     use std::io::Write;
-    let path = host_pid_path();
+    let path = host_show::pid_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path) {
         let _ = write!(f, "{}", std::process::id());
@@ -367,32 +349,37 @@ mod show_unit_tests {
 /// `uuremote-server show` (desktop launcher): open the running host's window, or start the host in the
 /// foreground with its window when none runs (e.g. no systemd unit installed yet).
 fn show_running_host() -> Result<(), Box<dyn std::error::Error>> {
-    let running = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|p| *p > 1)
-        .filter(|pid| {
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            let own = std::env::current_exe().ok();
-            exe.is_some() && exe.as_ref().and_then(|p| p.file_name()) == own.as_ref().and_then(|p| p.file_name())
-        });
-    if let Some(pid) = running {
-        if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+    let exe = std::env::current_exe()?;
+    let present = || {
+        matches!(
+            host_show::try_open(&exe, host_show::BinaryMatch::Name),
+            Ok(host_show::Outcome::Sent)
+        )
+    };
+    if present() {
+        return Ok(());
     }
+
     // Stopped from the tray but installed as a user service: start the service (not a second,
     // unmanaged host), wait for it to publish its pid, then ask it to show the window.
     let unit = std::env::var("UU_SERVICE_UNIT").unwrap_or_else(|_| "uuremote-native.service".into());
     let installed = std::process::Command::new("systemctl").args(["--user", "cat", &unit])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let pid_path = host_show::pid_path();
     if installed && std::process::Command::new("systemctl").args(["--user", "start", &unit]).status().is_ok_and(|s| s.success()) {
-        let before = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok();
+        let before = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok();
         for attempt in 0..60 {
             // `systemctl start` also returns 0 when the unit is skipped by a Condition or keeps
             // crashing under Restart=; report that instead of waiting 30 s for a pid (#62).
             if let Some(reason) = unit_not_running(&unit, attempt >= 2) { return Err(reason.into()); }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let fresh = std::fs::metadata(host_pid_path()).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
-            let pid = std::fs::read_to_string(host_pid_path()).ok().and_then(|s| s.trim().parse::<i32>().ok());
-            if let (true, Some(pid)) = (fresh, pid) {
-                std::thread::sleep(std::time::Duration::from_millis(500)); // signal handler installed right after the pid
-                if unsafe { libc::kill(pid, libc::SIGUSR1) } == 0 { return Ok(()); }
+            let fresh = std::fs::metadata(&pid_path).and_then(|m| m.modified()).ok().is_some_and(|t| Some(t) != before);
+            if fresh {
+                // The process can publish its PID before the assist window is attached.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if present() {
+                    return Ok(());
+                }
             }
         }
         return Err(format!("{unit} is running but did not open its window within 30 s; check `journalctl --user -u {unit}`").into());
@@ -422,7 +409,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An unknown argument must never fall through to starting a second full host server.
     let arg1 = std::env::args().nth(1);
     let value_ok = match arg1.as_deref() {
-        Some(which @ ("set-encoder" | "set-codec")) => cli_pref_ok(which, &std::env::args().nth(2).unwrap_or_default()),
+        Some(which @ ("set-encoder" | "set-codec" | "set-unlock")) => cli_pref_ok(which, &std::env::args().nth(2).unwrap_or_default()),
         _ => true,
     };
     if let Some(code) = reject_cli(arg1.as_deref(), std::env::args().len(), value_ok) {
@@ -434,6 +421,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::args().nth(1).as_deref() == Some("show") { return show_running_host(); }
     if matches!(std::env::args().nth(1).as_deref(), Some("set-encoder") | Some("set-codec")) { return set_video_pref(); }
+    if std::env::args().nth(1).as_deref() == Some("set-unlock") { return set_unlock(); }
     if assist_enabled && !unified {
         if std::env::args().len() > 2 { return Err("assist accepts no additional arguments; configure it with a private UU_CONFIG".into()); }
         assist::configure()?;

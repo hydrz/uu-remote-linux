@@ -4,12 +4,13 @@
 
 > **A note first**
 >
-> NetEase UU Remote (网易 UU 远程) is a great remote-desktop tool, but there is no Linux version on its
-> official website. So, with the help of Claude and Codex, I wrote this open-source Linux host: install it,
+> When this project began, NetEase UU Remote (网易 UU 远程) had yet to release a Linux version on its
+> official website. With the help of Claude and Codex, I wrote this open-source Linux host: install it,
 > and you can control your Linux machine from the official Mac / Windows / mobile UU Remote clients.
 > It now also ships an **experimental Linux viewer**, `uuremote-viewer`, that controls official Windows / Mac hosts or this
 > project's host from Linux (desktop, file transfer, terminal, port mapping, remote assistance; see
 > [below](#experimental-native-viewer-uuremote-viewer)).
+> The viewer also supports desktop connections to the official Linux host.
 > Desktop-less **Synology / NAS** boxes can run it in Docker: [deployment guide](docs/deploy-nas-docker.md#english), image
 > [`ghcr.io/vallierdev/uu-remote-linux`](https://github.com/VallierDev/uu-remote-linux/pkgs/container/uu-remote-linux).
 >
@@ -27,9 +28,13 @@
 
 Launcher icons use the system icon theme instead of emoji glyphs, so they do not depend on emoji font coverage.
 
+On Omarchy 4.6, copy the [Papercraft or Arcade icon template](contrib/omarchy/icons) into `~/.config/omarchy/icons/<set>/` (`papercraft` or `arcade`), then run `omarchy icons set <set>`. The host and viewer share the icon and follow the active palette.
+If an earlier user install left a regular file at `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg`, move it to a backup location and copy the repository's [default icon](packaging/common/desktop/uu-remote-linux.svg) into `~/.config/omarchy/icons/original/` before refreshing the set. Omarchy can then manage the original path and render the default artwork when you select Original.
+
 Signed-in graphical hosts report the system wallpaper for disconnected device cards in official clients
 (no desktop-window screenshot). GNOME/Cinnamon, KDE, Xfce and Omarchy on Hyprland are supported (following the current wallpaper); checks run every 60 seconds
-and unchanged content is not uploaded again. Other desktops can set `UU_WALLPAPER=/absolute/path/image.png`
+and unchanged content is not uploaded again. WebP backgrounds are converted to JPEG with FFmpeg before upload.
+Other desktops can set `UU_WALLPAPER=/absolute/path/image.png`
 (PNG/JPEG/WebP). Set `UU_WALLPAPER_UPLOAD=0` to disable; guest and headless hosts skip reporting.
 See [protocol evidence and limitations](docs/wallpaper-protocol.md).
 
@@ -74,6 +79,7 @@ Protocol strings and messages that come from the UU servers are shown as the ser
 | Remote assistance (experimental) | Like the official client: share the **device ID + verification code**; the other person enters them under 开始协助 in UU Remote. Works before sign-in (guest identity) and after; see below |
 | Remote desktop | H.264 video, NVENC hardware encoding on NVIDIA GPUs, libx264 otherwise; the viewer draws its local pointer, so there is no double cursor |
 | Mouse / keyboard | Absolute and relative motion, clicks, wheel, keys; no spurious key repeat on high-latency links; optional uinput virtual devices on Wayland (layout independent, see below) |
+| Mobile key mapping | Android UU Remote's on-screen single keys, shortcuts, and mouse buttons use the existing desktop input backend |
 | Mac shortcuts | **Recommended**: turn off 「使用 macOS 快捷键」 (use macOS shortcuts) in the Mac viewer's remote-window menu; then Cmd+C/V/A/F/X/Z work as on a Mac (Cmd+C/V become Ctrl+Shift+C/V in terminals) and Ctrl+C always interrupts. With the option on, the viewer sends Cmd as Ctrl: in a terminal Ctrl+V / Cmd+V paste, Ctrl+C interrupts, copy is Cmd+Shift+C (X11) |
 | Pointer shape | Remote cursor shape is mirrored to the viewer (X11) |
 | Clipboard | Two-way text sync; Wayland mobile IME text inputs use clipboard paste fallback (see below) |
@@ -82,7 +88,7 @@ Protocol strings and messages that come from the UU servers are shown as the ser
 | Sound | System audio captured from PulseAudio / PipeWire and sent as Opus |
 | File transfer | Upload, download (including folders), create folder, rename, delete; iOS quick uploads use the default receive directory (the current user’s home) |
 | Terminal | The official "Terminal" tool, PTY sessions, multiple sessions, rename, termination and automatic list refresh; input and detach messages from an old connection cannot affect a reattached session |
-| Lock state and auto unlock | Lock state is reported to the viewer; with "auto unlock" enabled in the client, the password is verified with PAM and the session is unlocked |
+| Lock state and auto unlock | Lock state is reported to the viewer; with "auto unlock" enabled in the client, the password is verified with PAM and the session is unlocked; the Windows viewer has no such option, so the host can enable a passwordless fallback unlock (off by default, see "Lock state and auto unlock") |
 | Lock after remote session | Stored on the host, so it still applies after reconnecting |
 | Mute host while controlled | Host speakers are muted while the viewer still hears the sound; the previous mute state is restored afterwards |
 | System actions | Lock, show desktop, task manager (system monitor), reboot, shut down (via `systemctl`; needs polkit permission for the user, usually an active local graphical session; without it the action fails and is logged, no password dialog appears on the host) |
@@ -130,6 +136,8 @@ Scaled GNOME desktops using native Portal input use EIS on the same authorized s
 GNOME Portal CONTROL no longer waits for a consent dialog or the first video frame. It announces the selected desktop before reporting secure-desktop state and receiving the official viewer's “auto unlock host” request. The official Android viewer requires this desktop selection before entering its auto-unlock flow, so the notification must precede capture readiness; actual screen dimensions, codec information and capture permissions still follow their real readiness state. Enable auto unlock in the viewer and use the current Linux user's login password. The host verifies it with PAM, unlocks the existing GNOME session, requests display wake, and restores capture, input and clipboard through the shared Portal session. Initial consent or revoked permissions still require local approval. Reconnect if physical or logical dimensions change.
 
 The host also accepts a desktop connection while GNOME is locked with no Portal session yet (a cold connection): it reports lock state and accepts auto unlock, then restores picture, input and clipboard after unlock. While Portal is pending, the host sends generated black video once per second on the negotiated track by default, allowing the official iPhone viewer to enter its auto-unlock flow without extra configuration. Verified on Ubuntu GNOME Wayland with the official Mac viewer; iPhone 4.42.0 with H.265 completed a same-executable control experiment: black video ON succeeded, OFF failed, and ON succeeded again ([#29](../../issues/29)). **Limitation**: this is synthetic black video, not the GNOME lock screen, and it does not enable native mouse/keyboard input while locked. Enable 「自动解锁被控端」 in the UU client under 控制中心 → 安全 and enter the password. Without saved Portal permission, local consent is still required after unlock before the real desktop can appear.
+
+**Fallback unlock for Windows viewers**: the official auto-unlock feature only works when the viewer is macOS / iOS / Android — the Windows viewer never sends an unlock request, so a locked desktop stays on black video. `uuremote-server set-unlock on` enables the host-side fallback: after each desktop connection it waits 4 s and re-checks the lock state (an Android / Mac auto unlock that already succeeded, an unknown state, or a connection that already sent its own unlock request all skip it); if still locked it clears the session lock directly with `loginctl unlock-session`, no password check, then restores picture, input and clipboard in the same session. Only the result is logged (`Local unlock on connect: result=…`). The `local_unlock` value in `host_settings.json` is read on every desktop connection, so the next connection already sees a change and no service restart is needed; `set-unlock off` (the default) restores the previous behavior. Per NetEase's own help pages, saved-password auto unlock is not supported when the controller is Windows. **Security note**: once enabled, any device logged in to the same UU account unlocks the screen without a password just by opening the desktop — enable it only if you accept that.
 
 On KDE Plasma (KWin), the Portal screencast stays alive after the session locks. The host now opens capture while locked by default, so a cold connection shows the real lock screen and the password can be entered with the remote keyboard instead of receiving black video ([#227](../../issues/227), [#229](../../pull/229)). Set `UU_LOCKED_CAPTURE=0` to disable this and return to the black-video and auto-unlock path. Detection requires `XDG_CURRENT_DESKTOP` or `XDG_SESSION_DESKTOP` in the systemd user environment. Without either the host falls back to black video, and `UU_LOCKED_CAPTURE=1` forces the new behavior. Portal pointer input remains blocked while locked, and the keyboard uses uinput and can enter the password. This does not apply to GNOME: Mutter closes the Portal session on lock, so the black-video and auto-unlock behavior above is unchanged.
 
@@ -203,6 +211,10 @@ cd uu-remote-linux-<version>-x86_64-linux
 The script installs the binaries and plugins under `~/.local`, writes the systemd user unit (an existing one is kept) and checks
 FFmpeg with libx264 (without it the viewer stays on 正在传输画面). A missing FFmpeg is installed through sudo with apt or pacman;
 Fedora needs RPM Fusion and openSUSE needs Packman first, and the script only prints the command instead of adding third-party repositories.
+On Omarchy, upgrades preserve an existing theme-managed launcher icon link.
+When an Omarchy tarball install or upgrade includes both the host and viewer, the app menu shows the viewer by default.
+Open the host window from **This device → Open host window** in the viewer or run `uuremote-server show`.
+Pass `--show-host-launcher` on install or upgrade to show both entries. Host-only tarballs and other desktops keep their usual menu entries.
 The host also checks FFmpeg at startup and on every desktop connection: when it is not runnable it logs an error and shows a desktop notification (without a notification daemon it opens its window with a red hint), at most every 5 minutes. Install it and reconnect; no restart is needed.
 
 One package covers X11, wlroots compositors (Hyprland, Sway, niri) and GNOME/KDE Wayland: the backend is chosen from the
@@ -292,7 +304,7 @@ sudo apt install libwayland-dev libxkbcommon-dev wl-clipboard
 # optional: GNOME/KDE portal backend
 sudo apt install libglib2.0-dev libpipewire-0.3-dev libei-dev
 # optional: headers for the inproc-av VAAPI/DRI3 engines (libva itself is loaded at runtime)
-sudo apt install libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev
+sudo apt install libva-dev libgbm-dev libx11-xcb-dev libxcb-dri3-dev libxcb-damage0-dev libx264-dev
 # In-process audio capture and Opus encoding for inproc-av
 sudo apt install libpulse-dev libopus-dev
 ```
@@ -312,7 +324,9 @@ cargo build --release --features wayland,portal   # + GNOME/KDE on Wayland
 ```
 
 The viewer's `viewer-ffmpeg` feature supports **FFmpeg 6.x only** (`pkg-config --modversion libavcodec` = 60.x); FFmpeg 7+ fails inside `ffmpeg-sys-next` with `avfft.h file not found` (#63).
-The host's optional `--features inproc-av` encodes with hardware inside the process on X11. It does not link FFmpeg development libraries; it loads the NVIDIA driver libraries (`libcuda.so.1`, `libnvidia-encode.so.1`) at runtime for NVENC (needs a driver with NVENC API 12.1, 530 or newer) and `libva.so.2`/`libva-drm.so.2` for VAAPI. When the capture and encoder sizes match, NVENC reads the XShm buffer directly, saving one host-to-device copy; VAAPI runs in process under the same feature (DRI3 DMA-BUF zero copy, or XShm upload without DRI3, then VPP to NV12 and VCN; H.264/HEVC). CPU encoding and `UU_CAPTURE=grab` keep the FFmpeg process; if the in-process hardware session fails it falls back to the matching FFmpeg process pipeline, then to the CPU. The default build and the release packages need neither feature.
+The host's optional `--features inproc-av` provides in-process encoding on X11. It does not link FFmpeg development libraries; it loads the NVIDIA driver libraries (`libcuda.so.1`, `libnvidia-encode.so.1`) at runtime for NVENC (needs a driver with NVENC API 12.1, 530 or newer) and `libva.so.2`/`libva-drm.so.2` for VAAPI. When the capture and encoder sizes match, NVENC reads the XShm buffer directly, saving one host-to-device copy; VAAPI runs in process under the same feature (DRI3 DMA-BUF zero copy, or XShm upload without DRI3, then VPP to NV12 and VCN; H.264/HEVC). CPU H.264 encoding (except 4:4:4 and `UU_CAPTURE=grab`) also uses in-process libx264: building requires `libx264-dev`, libx264 is loaded with dlopen at runtime, and initialization failure falls back to the FFmpeg process. Other CPU encoding and `UU_CAPTURE=grab` keep the FFmpeg process; if the in-process hardware session fails it falls back to the matching FFmpeg process pipeline, then to the CPU. The default build and the release packages need neither feature.
+
+CPU H.264 defaults to a 0.5-second GOP; `UU_VIDEO_GOP_SECONDS=2` selects 2 seconds to reduce keyframe overhead, with potentially slower packet-loss recovery. This variable overrides all encoder paths, accepts finite seconds greater than 0 and at most 10, and uses each path’s default for invalid values.
 
 On GNOME/KDE Wayland, enable in-process encoding with `cargo build --release --features wayland,portal,inproc-av` and `set-encoder vaapi`; support is limited to Portal + VAAPI.
 `UU_PORTAL_DMABUF=0` disables DMA-BUF in favor of in-process host upload; `UU_VIDEO_PIPELINE=process` restores external FFmpeg pipelines.
@@ -465,8 +479,8 @@ Common environment variables:
 |---|---|
 | `UU_CONFIG` | Config file path (default `~/.config/uuremote/config.json`) |
 | `UU_BASE_URL` | Cloud API base URL (default `https://api.nrd.nie.163.com`); corresponds to `base_url` in config file, environment variable takes precedence; a set but invalid value (e.g. missing `https://`) is an error; a successful QR login saves the address it used as `base_url` in the config file, so a host service started without the variable sends the credentials to the same server. For a lasting setup use only the config file `base_url` and do not set this variable in the systemd unit: it overrides the config file, and if it differs from the address used at login the credentials go to the other server |
-| `UU_CLIENT_VERSION` | Reported UU client version (`x-param-vn` and User-Agent). Default `4.45.0.4318` for the host and `4.49.0.6162` for the viewer. Corresponds to `client_version` in the config file. The environment variable takes precedence. |
-| `UU_VERSION_CODE` | Reported UU client version code (`x-param-vc`). Default `4318` for the host and `6162` for the viewer. Corresponds to `version_code` in the config file. The environment variable takes precedence. |
+| `UU_CLIENT_VERSION` | Reported UU client version (`x-param-vn` and User-Agent); shared default `4.50.0.6652` for both host and viewer. Corresponds to `client_version` in the config file and can also be persisted in `~/.config/uuremote/env.conf`; the environment variable takes precedence. If a client warns that the host/controller version is too old, override this together with `UU_VERSION_CODE`. |
+| `UU_VERSION_CODE` | Reported UU client version code (`x-param-vc`); shared default `6652` for both host and viewer. The config file accepts a string or unsigned integer for `version_code`, and `~/.config/uuremote/env.conf` is supported; the environment variable takes precedence. Use the version and code from the same official release when overriding them. |
 | `UU_DESKTOP_BACKEND` | `auto` / `x11` / `wayland` / `portal` / `kms` (experimental feature) / `none` (headless) |
 | `UU_DESKTOP_RESIZE=0` | on X11, keep the desktop resolution and only scale the encoded stream when the viewer picks a resolution |
 | `UU_NVENC_RGB=0` / `=1` | NVENC encodes BGRA directly (saves CPU). Off by default when a monitor is connected to the NVIDIA card (slower when the desktop is composited on the same GPU); `0` forces off, `1` forces on |
@@ -501,7 +515,9 @@ Common environment variables:
 With it the host also reaches the cloud TURN relays over TCP/TLS (CONNECT through the unauthenticated `http://` proxy in `HTTPS_PROXY`/`ALL_PROXY`, or directly without one), for hosts whose UDP cannot reach the TURN servers but whose TCP/proxy can. TURN certificates are chain-verified; a name mismatch is tolerated only when the cloud-supplied TURN address is an IP (media itself is end-to-end DTLS-SRTP). Without the setting only UDP relays are used, as before. **This creates no new network access**: login, signaling and media each still need an allowed network path. Connector errors expose only fixed categories/HTTP status; do not enable dependency TRACE logs that may record URLs or authentication information.
 
 Host settings such as "lock after remote session" and "mute host" are stored in
-`~/.config/uuremote/host_settings.json`. The same file stores `video_encoder`
+`~/.config/uuremote/host_settings.json`. The same file also stores `local_unlock` (the
+Windows-viewer fallback unlock, written by `uuremote-server set-unlock on|off`, off by default and
+re-read on every desktop connection, so no restart is needed). The same file stores `video_encoder`
 (`auto`/`cpu`/`vaapi`/`nvenc`) and `video_codec` (`auto`/`h264`/`h265`), written by
 `uuremote-server set-encoder` and `uuremote-server set-codec` (illegal arguments exit 2).
 A value other than `auto` beats `UU_VIDEO_ENCODER` / `UU_VIDEO_CODEC`; `auto` or a missing
@@ -527,7 +543,7 @@ The environment variables above can also live in one file: `~/.config/uuremote/e
 
 Custom bitrate follows the Mbps value selected in the client; for example, 1 Mbps sets an encoder cap of 1000 kbit/s.
 
-With external FFmpeg CPU encoding, the bitrate presets (Original / Ultra / HD / custom) use average bitrate (ABR) to avoid gray keyframes at 4K and low bitrates; Auto keeps constant rate factor (CRF).
+FFmpeg and in-process libx264 CPU H.264 encoding use the same average bitrate (ABR) policy: target 3/4 of the effective cap, with a VBV buffer equal to the cap clamped to 500–8000 kbit. Auto and unlimited custom quality start with an 8 Mbit/s ceiling; other modes use the viewer’s selection. The congestion governor can lower this cap and applies changes by restarting the encoder.
 
 ## Let an AI agent install or develop it
 
@@ -561,6 +577,13 @@ flowchart LR
 - Logs never contain keystrokes, terminal text, clipboard contents, file contents, passwords or tokens.
 - For auto unlock the password is stored in the **viewer** (the official client). The host only checks it
   once with PAM; it is never written to disk or logs.
+- The host-side fallback unlock (`uuremote-server set-unlock on`) skips the password and runs
+  `loginctl unlock-session` directly: its trust model is "a device logged in to the same UU account",
+  the same level of access the terminal tool already has against a logged-in user. It is off by
+  default; enabling it means you accept that same-account devices unlock the screen without a
+  password. The password-based path from Android / Mac / iPhone viewers is unchanged: a connection
+  that did send an unlock request (even one with a rejected password) is never given the fallback,
+  so the fallback cannot be used to walk around the password check.
 - Only devices logged in to the same UU account can connect. Keep your UU account safe.
 
 ## License
@@ -603,6 +626,9 @@ one "frame" and the IRAP gate then rejects all of them: the connection stalls at
 sends about 12 kbit/s. `UU_VIDEO_CODEC=h265` selects H.265 explicitly for A/B diagnosis.
 
 ### VAAPI
+
+Hyprland native capture can opt into **DMA-BUF → in-process VAAPI** with damage-driven pacing and low-rate idle keepalives. Build `wayland,inproc-av`, set `UU_WAYLAND_DMABUF=1 UU_WAYLAND_VAAPI_INPROC=1`, and select `vaapi`. It reuses the existing VAAPI engine; see [native Wayland VAAPI](docs/wayland-vaapi.md) for limits, fallback and verification.
+
 
 `UU_VIDEO_ENCODER=vaapi` or `set-encoder vaapi` selects Intel/AMD H.264 VAAPI explicitly.
 `UU_VAAPI_DEVICE` defaults to `/dev/dri/renderD128` (render-node permissions required).
@@ -695,9 +721,17 @@ No official "no desktop" error code was found for headless desktop offers, so th
 
 See [SDL viewer video scheduling](docs/viewer-video-scheduling.md).
 
+The viewer sends input heartbeats every 30 ms, matching the official controller,
+so the Mac host's 200-ms input watchdog does not release held keys or mouse drags.
+See [input heartbeat evidence](docs/viewer-input-heartbeat.md).
+
+Viewer media sockets request a 4 MiB UDP receive buffer, subject to OS limits, to reduce kernel drops during large keyframe bursts. Video reordering allows time for WebRTC retransmissions before dropping the initial Mac keyframe and its SPS/PPS. The compressed-video queue accommodates repair bursts with both count and byte limits. Ordered video is processed immediately; actual packet gaps wait up to about 250 ms before being skipped. `UU_VIEWER_DIAGNOSTICS=1` adds stage-by-stage video-type counts and drop reasons to a direct `connect` command, without logging picture content; see the scheduling notes above.
+For account-connected Mac desktops, explicit FFmpeg errors about missing startup parameters trigger a fresh connection after eight seconds without a picture, provided CONTROL/echo and video reception are working. At most three retries are allowed. Sessions that have displayed a picture, ordinary slow startup and remote assistance do not trigger this recovery.
+
 `uuremote-viewer` is a Linux **viewer/controller**: it connects to and controls other devices on your UU account (official Windows / Mac
 hosts or this project's Linux host), and can start remote assistance with someone's device ID and code. It is experimental and
 separate from the host `uuremote-server`; the default host build and behaviour are unchanged.
+Desktop connections to the official Linux host use the same keyboard codes as Windows hosts.
 
 **Get it**: release tarballs include `uuremote-viewer` (x86_64) from this version on. Runtime needs GTK3, SDL2 (Ubuntu/Debian:
 `libsdl2-2.0-0`) and the `ffmpeg` command; SDL desktop windows synchronize text clipboard directly on Wayland/X11 without extra clipboard tools; the terminal needs a local
@@ -725,6 +759,7 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
   shares `~/.config/uuremote/config.json` with the host (`UU_CONFIG` selects another), so it **cannot connect to a host on the same
   machine with the same identity**; other devices are fine.
 - `uuremote-viewer ui`: launcher listing your devices: desktop, view-only, files, terminal, port mapping, reboot/shutdown, assistance.
+  The This device card in All devices and Remote assistance opens the running host window. If the host service is stopped, Open settings takes you to the opt-in switch under Security.
 - CLI: `connect DEVICE false - echo legacy [--view-only]` (desktop), `files DEVICE ls|get|put …`, `terminal DEVICE [SESSION]`,
   `terminal-ui DEVICE NAME`, `portmap DEVICE LOCAL_PORT HOST PORT` (listens on 127.0.0.1 only), `power DEVICE reboot|shutdown`, `unbind DEVICE` (remove a device from the account; also under "More tools" in the launcher),
   `assist CONNECT_ID` (the code is read from one stdin line, never an argument). See `uuremote-viewer --help`.
@@ -751,8 +786,9 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
 - Desktop offers H.264 / H.265; the host chooses the codec. `UU_VIEWER_CODEC=h264` limits both SDP and decoder capabilities to H.264.
   The default request stays 4:2:0; `UU_VIEWER_CHROMA=444` requests true color (4:4:4) after CONTROL opens. The host may fall back to
   4:2:0, as reported by CaptureSettingSync. FFmpeg converts either chroma format to RGB24 for display.
-- Frames are decoded at the host's native resolution and scaled to the window with linear filtering; a host resolution
-  change restarts the decoder. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
+- Frames are decoded at the host's native resolution and scaled to the window with linear filtering. Each frame carries
+  its actual dimensions, so resolution changes preserve decoder parameters and reference pictures instead of freezing
+  after the first picture. `UU_VIEWER_SIZE=WxH` forces a fixed letterboxed canvas instead.
 
 The SDL remote desktop window disables local IME text composition and forwards physical keys; use the remote host’s input method and its language toggle (for example, Shift) to enter Chinese.
 

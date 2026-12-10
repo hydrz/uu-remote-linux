@@ -76,15 +76,18 @@ fn xrandr_refresh(text: &str) -> Option<f64> {
 /// Keyframe interval. All-intra 60fps measured 30 Mbit/s on the real desktop (saturating the
 /// viewer's Wi-Fi: 3-6 fps received). On a static desktop with NVENC CQ18 a 0.5s GOP measured
 /// 7.7 Mbit/s and a 2s GOP 1.9 Mbit/s. A broken prediction chain freezes until the next IDR or
-/// a PLI. Only the in-process encoder answers PLI/FIR with an IDR, so the child-process path
-/// keeps the short 0.5s GOP and the longer 2s GOP is used only where an on-demand IDR exists.
+/// a PLI. CPU and child-process encoders default to 0.5s for recovery; native hardware
+/// encoders retain 2s and can answer PLI/FIR with an IDR.
 const GOP_SECONDS_PROCESS: f64 = 0.5;
 const GOP_SECONDS_IN_PROCESS: f64 = 2.0;
 
 /// Keyframe interval in frames at the nominal rate. `UU_VIDEO_GOP_SECONDS` overrides the default for both paths.
 fn gop_frames(fps: u32, in_process: bool) -> u64 {
+    gop_frames_with_override(fps, in_process, std::env::var("UU_VIDEO_GOP_SECONDS").ok().as_deref())
+}
+fn gop_frames_with_override(fps: u32, in_process: bool, value: Option<&str>) -> u64 {
     let default = if in_process { GOP_SECONDS_IN_PROCESS } else { GOP_SECONDS_PROCESS };
-    let seconds = std::env::var("UU_VIDEO_GOP_SECONDS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+    let seconds = value.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 10.0).unwrap_or(default);
     ((f64::from(fps) * seconds).round() as u64).max(1)
 }
 const MAX_ACCESS_UNIT: usize = 8 * 1024 * 1024;
@@ -213,6 +216,7 @@ struct CompleteFrame {
     sequence: u64,
     completed_at: Instant,
     data: bytes::Bytes,
+    is_new: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -221,8 +225,6 @@ impl CompleteFrame {
         self.codec==settings.codec && self.source_id==settings.source_id && self.source_generation==settings.source_generation
     }
 }
-
-const RTP_CLOCK: u64 = 90_000;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum Encoder { Cpu, Nvenc, Vaapi }
@@ -343,7 +345,7 @@ fn encoder_options(settings: &VideoSettings, encoder: Encoder, gop: &str, rgb: O
     let mut options = vec!["-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
         "-profile:v", profile, "-pix_fmt", pix_fmt, "-g", gop, "-threads", "4",
         "-maxrate", &maxrate, "-bufsize", &bufsize, "-x264-params", &params];
-    // Capped CRF starves repeated 4K keyframes; use ABR for bitrate presets.
+    // Capped CRF starves repeated 4K keyframes; use ABR for the effective cap, including Auto.
     if settings.max_kbps().is_some() { options.extend(["-b:v", &target]); }
     else { options.extend(["-crf", &cq]); }
     options.into_iter().map(str::to_owned).collect()
@@ -666,29 +668,6 @@ async fn probe_hevc(spec: FfmpegSpec, requested: Encoder) -> bool {
     false
 }
 
-/// Round UP (+1ns float guard) so webrtc's floor(duration*90000) yields exactly `ticks`.
-fn ticks_to_duration(ticks: u64) -> Duration {
-    Duration::from_nanos((ticks * 1_000_000_000 + RTP_CLOCK - 1) / RTP_CLOCK + 1)
-}
-
-/// RTP timestamps follow when frames actually leave the encoder, not a nominal
-/// 60fps count: a starved X11 capture would otherwise stamp 5fps as 60fps.
-/// webrtc-rs stamps a sample with the running timestamp and only then advances it
-/// by the sample duration, so each duration predicts the gap to the NEXT frame
-/// (one nominal frame after this one). A stall costs one frame of timing error
-/// and is corrected on the following frame instead of accumulating.
-struct RtpTimeline { origin: Option<Instant>, stamp: u64, fps: u64 }
-impl Default for RtpTimeline { fn default() -> Self { Self { origin: None, stamp: 0, fps: FPS } } }
-impl RtpTimeline {
-    fn duration_after(&mut self, completed_at: Instant) -> Duration {
-        let origin = *self.origin.get_or_insert(completed_at);
-        let real = ((completed_at.saturating_duration_since(origin).as_nanos() * u128::from(RTP_CLOCK) + 500_000_000) / 1_000_000_000) as u64;
-        let advance = (real + RTP_CLOCK / self.fps).saturating_sub(self.stamp).max(1);
-        self.stamp += advance;
-        ticks_to_duration(advance)
-    }
-}
-
 /// Frames travel through a short queue so P-frames are never silently replaced.
 /// After an overflow, dependent frames are skipped until the next IDR, so the
 /// viewer never receives a broken prediction chain and no backlog can build up.
@@ -738,13 +717,14 @@ async fn read_encoder(
         settings.chroma = crate::capture_setting::CHROMA_420;
         log::info!("Chroma 4:4:4 requested; encoder={} source={} encodes 4:2:0", format!("{encoder:?}").to_ascii_lowercase(), crate::video_select::encoder_source_label(selection.encoder_source));
     }
-    if encoder == Encoder::Cpu { return read_encoder_with(size,display,portal,latest,Encoder::Cpu,true,sequence,settings,idr,budget,selection).await; }
+    if encoder == Encoder::Cpu { return read_encoder_cpu(size,display,portal,latest,sequence,settings,idr,budget,selection).await; }
     #[cfg_attr(not(feature = "inproc-av"), allow(unused_mut))]
     let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
     // A failed native session still leaves the matching FFmpeg hardware pipeline.
     #[cfg(feature = "inproc-av")]
     if let Err(error) = &result {
-        if !latest.is_closed() && native_inproc(&display, portal.is_some(), encoder) && x11_resized(&display, portal.is_some(), size).is_none() {
+        let inproc = native_inproc(&display, portal.is_some(), encoder);
+        if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size)) {
             log::warn!("In-process {} stream unavailable; switching to the FFmpeg process pipeline: {}",encoder.name_for(settings.codec),error);
             result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),encoder,false,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
         }
@@ -753,10 +733,33 @@ async fn read_encoder(
         Ok(())=>Ok(()),
         Err(error) if !latest.is_closed() && x11_resized(&display, portal.is_some(), size).is_none()=>{
             log::warn!("{} stream unavailable; switching scoped encoder to CPU: {}",encoder.name_for(settings.codec),error);
-            read_encoder_with(size,display,portal,latest,Encoder::Cpu,true,sequence,settings,idr,budget,selection).await
+            read_encoder_cpu(size,display,portal,latest,sequence,settings,idr,budget,selection).await
         },
         Err(error)=>Err(error),
     }
+}
+
+/// Encoder::Cpu opens the in-process libx264 engine first on X11; a failed in-process session
+/// (no libx264.so, X264_BUILD mismatch) still leaves FFmpeg's libx264 process pipeline.
+async fn read_encoder_cpu(
+    size: (u32, u32), display: String, portal: Option<Arc<crate::portal::PortalSession>>, latest: mpsc::Sender<Arc<CompleteFrame>>,
+    sequence: Arc<std::sync::atomic::AtomicU64>, settings: VideoSettings, idr: Arc<AtomicBool>, budget: Arc<Semaphore>,
+    selection: crate::video_select::Selection,
+) -> Result<(), String> {
+    #[cfg(feature = "inproc-av")]
+    {
+        let mut result = read_encoder_with(size,display.clone(),portal.clone(),latest.clone(),Encoder::Cpu,true,sequence.clone(),settings,idr.clone(),budget.clone(),selection).await;
+        if let Err(error) = &result {
+            let inproc = cpu_inproc(&display, portal.is_some(), Encoder::Cpu, &settings);
+            if inproc_fallback_allowed(inproc, latest.is_closed(), x11_resized(&display, portal.is_some(), size)) {
+                log::warn!("In-process libx264 stream unavailable; switching to the FFmpeg process pipeline: {error}");
+                result = read_encoder_with(size,display,portal,latest,Encoder::Cpu,false,sequence,settings,idr,budget,selection).await;
+            }
+        }
+        result
+    }
+    #[cfg(not(feature = "inproc-av"))]
+    read_encoder_with(size,display,portal,latest,Encoder::Cpu,true,sequence,settings,idr,budget,selection).await
 }
 
 /// A resized X11 root fails every encoder alike (x11grab BadMatch on the old size);
@@ -766,13 +769,21 @@ fn x11_resized(display: &str, portal: bool, size: (u32, u32)) -> Option<(u32, u3
     crate::capture::x11_size().filter(|current| *current != size)
 }
 
+/// An in-process session that failed may retry the FFmpeg child only while the viewer still
+/// reads this stream and a resized root is not the real reason (that restarts capture instead).
+#[cfg(feature = "inproc-av")]
+fn inproc_fallback_allowed(inproc: bool, latest_closed: bool, resized: Option<(u32, u32)>) -> bool {
+    inproc && !latest_closed && resized.is_none()
+}
+
 /// Same predicate `native_inproc` uses for backend/encoder eligibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeDisplayKind { X11, Wayland, Portal, Kms, None }
 
 pub(crate) fn native_engine_eligible(encoder: Encoder, kind: NativeDisplayKind) -> bool {
     #[cfg(feature = "inproc-av")]
-    { (kind == NativeDisplayKind::X11 || (kind == NativeDisplayKind::Portal && encoder == Encoder::Vaapi))
+    { (kind == NativeDisplayKind::X11 || (encoder == Encoder::Vaapi && (kind == NativeDisplayKind::Portal ||
+        (kind == NativeDisplayKind::Wayland && std::env::var("UU_WAYLAND_VAAPI_INPROC").as_deref() == Ok("1")))))
         && crate::inproc_encoder::selected(encoder) }
     #[cfg(not(feature = "inproc-av"))]
     { let _ = (encoder, kind); false }
@@ -782,6 +793,19 @@ pub(crate) fn native_engine_eligible(encoder: Encoder, kind: NativeDisplayKind) 
 #[cfg(feature = "inproc-av")]
 fn native_inproc(display: &str, portal: bool, encoder: Encoder) -> bool {
     native_engine_eligible(encoder, display_kind(display, portal))
+}
+
+/// Encoder::Cpu goes in-process for plain H.264 on X11: x264 cannot encode HEVC, and 真彩 4:4:4
+/// keeps the child process until a high444 CSP is wired in. Deliberately not part of
+/// `inproc_encoder::selected()`: the auto probe's native-unprobed semantics must not change.
+#[cfg(feature = "inproc-av")]
+fn cpu_inproc(display: &str, portal: bool, encoder: Encoder, settings: &VideoSettings) -> bool {
+    encoder == Encoder::Cpu
+        && settings.codec == VideoCodec::H264
+        && settings.chroma != crate::capture_setting::CHROMA_444
+        && display_kind(display, portal) == NativeDisplayKind::X11
+        && crate::inproc_encoder::damage_enabled()
+        && !crate::inproc_encoder::disabled()
 }
 
 #[cfg(feature = "inproc-av")]
@@ -812,7 +836,8 @@ async fn read_inprocess(
     let mut gate = DependencyGate::default();
     while let Some(unit) = units.recv().await {
         let sequence = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        gate.submit(&latest, Arc::new(CompleteFrame { source_generation: source.1, source_id: source.0, codec, sequence, completed_at: unit.completed_at, data: unit.data.into(), _permit: Some(unit.permit) }));
+        let is_new = unit.is_new;
+        gate.submit(&latest, Arc::new(CompleteFrame { source_generation: source.1, source_id: source.0, codec, sequence, completed_at: unit.completed_at, data: unit.data.into(), is_new, _permit: Some(unit.permit) }));
         if latest.is_closed() { break; }
     }
     // Dropping the receiver also unblocks the encoder if it is waiting to send.
@@ -852,11 +877,40 @@ fn buffer_for(settings: &VideoSettings, encoder: Encoder) -> u32 {
     } else { buffer_kbits(settings.max_kbps().unwrap_or(30_000), encoder) }
 }
 
-/// Rate-control arguments: constant quality capped at 30M (自动), or capped at the viewer's
-/// chosen bitrate.
+/// Match the FFmpeg child's effective cap, including the governor: CPU H.264 uses ABR at
+/// 3/4 of that cap and the same VBV bound. Auto now has an 8 Mbit/s ceiling, so it also uses ABR.
+#[cfg(feature = "inproc-av")]
+struct InprocRateControl { abr: bool, target_bps: i64, max_bps: i64, buffer_bits: i64 }
+
+#[cfg(feature = "inproc-av")]
+fn inproc_rate_control(settings: &VideoSettings, encoder: Encoder) -> InprocRateControl {
+    let max_kbps = i64::from(settings.max_kbps().unwrap_or(30_000));
+    InprocRateControl {
+        abr: settings.max_kbps().is_some(),
+        target_bps: settings.max_kbps().map_or(16_000, |k| i64::from(k) * 3 / 4) * 1000,
+        max_bps: max_kbps * 1000,
+        buffer_bits: i64::from(buffer_for(settings, encoder)) * 1000,
+    }
+}
+
+/// Rate-control bounds use the viewer's ceiling reduced by the congestion governor.
 fn rate_args(settings: &VideoSettings, encoder: Encoder) -> (String, String) {
     let max_kbps = settings.max_kbps().unwrap_or(30_000);
     (format!("{max_kbps}k"), format!("{}k", buffer_for(settings, encoder)))
+}
+
+#[cfg(feature = "inproc-av")]
+fn inproc_config(
+    settings: &VideoSettings, encoder: Encoder, size: (u32, u32), display: String,
+    portal: Option<Arc<crate::portal::PortalSession>>,
+) -> crate::inproc_encoder::Config {
+    let rate = inproc_rate_control(settings, encoder);
+    crate::inproc_encoder::Config {
+        portal, display, input: size, output: settings.output, fps: settings.effective_fps(),
+        gop: gop_frames(settings.effective_fps(), encoder != Encoder::Cpu) as u32, cq: settings.cq(),
+        abr: rate.abr, target_bps: rate.target_bps, max_bps: rate.max_bps, buffer_bits: rate.buffer_bits,
+        codec: settings.codec, chroma: settings.chroma, vaapi: encoder == Encoder::Vaapi, cpu: encoder == Encoder::Cpu,
+    }
 }
 
 async fn read_encoder_with(
@@ -879,25 +933,17 @@ async fn read_encoder_with(
         Some(Arc::new(capture))
     } else { None };
     #[cfg(feature = "inproc-av")]
-    if allow_inproc && x11_region.is_none() && native_inproc(&display, portal.is_some(), encoder) {
-        let max_kbps = settings.max_kbps().unwrap_or(30_000) as i64;
-        let config = crate::inproc_encoder::Config {
-            portal: portal.clone(),
-            display: display.clone(), input: size, output: settings.output, fps: settings.effective_fps(),
-            gop: gop_frames(settings.effective_fps(), true) as u32, cq: settings.cq() as u32,
-            target_bps: settings.max_kbps().map_or(16_000, |k| i64::from(k) * 3 / 4) * 1000,
-            max_bps: max_kbps * 1000, buffer_bits: i64::from(buffer_for(&settings, encoder)) * 1000, codec: settings.codec, chroma: settings.chroma,
-            vaapi: encoder == Encoder::Vaapi,
-        };
+    if allow_inproc && x11_region.is_none() && (native_inproc(&display, portal.is_some(), encoder) || cpu_inproc(&display, portal.is_some(), encoder, &settings)) {
+        let config = inproc_config(&settings, encoder, size, display.clone(), portal.clone());
         log::info!("Desktop encoder: display={} source={}x{} output={:?} fps={} cq={} maxrate={}k encoder={} source={} pipeline=in-process",
-            display,size.0,size.1,settings.output,settings.effective_fps(),config.cq,max_kbps,encoder.name_for(settings.codec),
+            display,size.0,size.1,settings.output,settings.effective_fps(),config.cq,config.max_bps / 1000,encoder.name_for(settings.codec),
             crate::video_select::encoder_source_label(selection.encoder_source));
         return read_inprocess(config, latest, sequence, idr, budget, (settings.source_id, settings.source_generation)).await;
     }
     let source_size = size;
     let size = format!("{}x{}", size.0, size.1);
     let fps = settings.effective_fps().to_string();
-    // Keep the IDR interval at 2 s whatever the frame rate.
+    // Keep the process pipeline IDR interval at the configured duration.
     let gop = gop_frames(settings.effective_fps(), false).to_string();
     let (maxrate, _) = rate_args(&settings, encoder);
     let cq = settings.cq().to_string();
@@ -1064,7 +1110,7 @@ async fn read_encoder_with(
             let sequence = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let permit=if wayland {Some(permits_rx.recv().await.ok_or("Capture producer stopped")?)} else {None};
             gate.submit(&latest, Arc::new(CompleteFrame { source_generation: settings.source_generation, source_id: settings.source_id,
-                codec: settings.codec, sequence, completed_at: Instant::now(), data: frame, _permit: permit,
+                codec: settings.codec, sequence, completed_at: Instant::now(), data: frame, is_new: true, _permit: permit,
             }));
             if latest.is_closed() { return Ok(()); }
         }
@@ -1088,7 +1134,7 @@ pub(crate) fn transport_closed(pc: &RTCPeerConnection) -> bool {
 pub(crate) fn probe_plan() -> Result<(crate::video_select::Selection, VideoSettings), String> {
     let fps=crate::wayland::capture_fps(std::env::var("UU_PROBE_FPS").ok().as_deref())?;
     // UU_PROBE_QUALITY selects a viewer preset (1 fast 1M, 2 general 2M, 3 HD 8M, 4 bluray 20M,
-    // 5 auto); bitrate presets exercise the capped/ABR encoder path instead of CRF.
+    // 5 auto); all CPU H.264 modes exercise ABR with the effective cap (Auto starts at 8M).
     let quality=match std::env::var("UU_PROBE_QUALITY").ok().as_deref() {
         None=>crate::capture_setting::QUALITY_AUTO,
         Some(v)=>v.parse::<u64>().ok().filter(|q|(1..=5).contains(q)).ok_or("UU_PROBE_QUALITY must be 1-5")?,
@@ -1276,7 +1322,6 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     // The privacy screen swaps the portal stream to a virtual output that can have another size.
     let mut portal_size = portal.as_ref().map(|p| p.size());
     let mut previous = None;
-    let mut timeline = RtpTimeline { fps: u64::from(current.effective_fps()), ..Default::default() };
     let mut settings_open = true;
     let mut frames = 0u64;
     let mut skipped = 0u64;
@@ -1330,7 +1375,6 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
         if next != current || send_interrupted {
             let discard = next.codec != current.codec || next.source_generation != current.source_generation || next.source_id != current.source_id || send_interrupted;
             current = next;
-            timeline.fps = u64::from(next.effective_fps());
             // A viewer resolution choice may have changed the X11 display mode (desktop_mode).
             if let Some(resized) = x11_resized(&display, portal_stream, size) { size = resized; }
             if discard {
@@ -1397,16 +1441,19 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
                 // A closed queue means the reader ended; its JoinHandle carries the reason.
                 let Some(frame) = frame else { return (&mut reader.0).await.map_err(|e| format!("Encoder reader task: {e}"))?; };
                 if !frame.matches(&current) { continue; }
-                let duration = timeline.duration_after(frame.completed_at);
                 if let Some(last) = previous { skipped += frame.sequence.saturating_sub(last + 1); }
                 max_age_ms = max_age_ms.max(frame.completed_at.elapsed().as_millis());
                 // Continue monitoring close even if the network send stalls.
                 let sample = Sample {
-                    data: frame.data.clone(), duration, ..Default::default()
+                    data: frame.data.clone(), ..Default::default()
                 };
-                let extensions = [crate::rtp_metadata::capture_index(0), crate::rtp_metadata::new_frame()];
+                // Official GameViewer (streamer.dll) negotiates WebRTC-VideoIsNewFrame/Enabled and tracks
+                // both `frames` and `newFrames`/`newFramesPerSecond`. Static repeat/keepalive frames are
+                // sent with is_new=false (video-frame-is-new-frame=0) so viewer stats and jitter buffer
+                // recognize idle repetitions without registering spurious new frame updates or watchdog stalls.
+                let extensions = [crate::rtp_metadata::capture_index(0), crate::rtp_metadata::is_new_frame(frame.is_new)];
                 let sent_before=track.revision();
-                let send = track.write_sample_with_extensions(frame.codec, &sample, &extensions);
+                let send = track.write_sample_at(frame.codec, &sample, frame.completed_at, &extensions);
                 let send_started=Instant::now();
                 tokio::pin!(send);
                 loop {
@@ -1443,6 +1490,24 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cpu_gop_defaults_to_half_a_second() {
+        assert_eq!(super::gop_frames_with_override(60, false, None), 30);
+    }
+    #[test]
+    fn explicit_gop_can_select_two_seconds() {
+        assert_eq!(super::gop_frames_with_override(60, false, Some("2")), 120);
+    }
+    #[test]
+    fn invalid_gop_uses_default() {
+        for value in ["NaN", "inf", "0", "-1", "11", "bad"] {
+            assert_eq!(super::gop_frames_with_override(60, false, Some(value)), 30);
+        }
+    }
+    #[test]
+    fn hardware_inprocess_gop_is_unchanged() {
+        assert_eq!(super::gop_frames_with_override(60, true, None), 120);
+    }
     #[test]
     fn auto_quality_encodes_at_the_8m_ceiling() {
         assert_eq!(super::rate_args(&crate::capture_setting::VideoSettings::default(), super::Encoder::Cpu).0,
@@ -1558,7 +1623,7 @@ mod tests {
         for sequence in 1..=2 {
             let permit=budget.clone().acquire_owned().await.unwrap();
             gate.submit(&tx,Arc::new(CompleteFrame { source_generation: 0, source_id: 0,codec:VideoCodec::H264,sequence,completed_at:Instant::now(),
-                data:vec![0,0,1,5,42].into(),_permit:Some(permit)}));
+                data:vec![0,0,1,5,42].into(),is_new:true,_permit:Some(permit)}));
         }
         let sending=rx.recv().await.unwrap();
         assert_eq!(budget.available_permits(),0);
@@ -1722,7 +1787,7 @@ mod tests {
         let old_tx = tx.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let frame = |sequence, idr| Arc::new(CompleteFrame { source_generation: 0, source_id: 0, _permit: None,
-            sequence, codec: VideoCodec::H264, completed_at: Instant::now(),
+            sequence, codec: VideoCodec::H264, completed_at: Instant::now(), is_new: true,
             data: vec![0, 0, 1, 9, 240, 0, 0, 1, if idr { 5 } else { 1 }, 42].into(),
         });
         let mut reader = EncoderTask(tokio::spawn(async move {
@@ -1770,53 +1835,11 @@ mod tests {
         assert!(!is_independent_frame(&[0,0,1,9,240,0,0,1,1,42]));
         assert!(!is_independent_frame(&[0,0,1,7,1,0,0,0,1]));
     }
-    #[test]
-    fn rtp_ticks_survive_webrtc_floor_conversion(){
-        for ticks in (1..=200_000).chain([90_000*60, 90_000*3600]) {
-            assert_eq!((ticks_to_duration(ticks).as_secs_f64()*90000.) as u64,ticks);
-        }
-    }
-    fn stamps(offsets_ms:&[u64])->Vec<u64>{
-        let start=Instant::now();
-        let mut timeline=RtpTimeline::default();
-        let mut stamp=0;
-        offsets_ms.iter().map(|ms|{
-            let current=stamp;
-            stamp+=(timeline.duration_after(start+Duration::from_millis(*ms)).as_secs_f64()*90000.) as u64;
-            current
-        }).collect()
-    }
-    #[test]
-    fn steady_60fps_keeps_exact_1500_tick_spacing_for_an_hour(){
-        let start=Instant::now();
-        let mut timeline=RtpTimeline::default();
-        let mut stamp=0u64;
-        for frame in 0..216_000u64 {
-            let at=start+Duration::from_nanos(frame*1_000_000_000/FPS);
-            assert_eq!(stamp,frame*1500);
-            stamp+=(timeline.duration_after(at).as_secs_f64()*90000.) as u64;
-        }
-    }
-    #[test]
-    fn starved_capture_is_stamped_at_real_time_not_nominal_60fps(){
-        // 5fps capture: frames 200ms apart must be ~18000 ticks apart, not 1500.
-        let s=stamps(&[0,200,400,600,800]);
-        assert_eq!(s[0],0);
-        for pair in s.windows(2).skip(1) { assert_eq!(pair[1]-pair[0],18_000); }
-    }
-    #[test]
-    fn stall_costs_one_frame_then_timeline_matches_real_time(){
-        let s=stamps(&[0,17,517,534,551]);
-        assert_eq!(s[2],17*90+1500);     // predicted before the stall was visible
-        assert_eq!(s[3],517*90+1500);    // realigned: one nominal frame after real stall end
-        assert_eq!(s[4],534*90+1500);    // no residual offset accumulates
-        assert!(s.windows(2).all(|p|p[1]>p[0]));
-    }
     #[tokio::test]
     async fn bounded_queue_never_sends_broken_prediction_chain_after_overload(){
         let(tx,mut rx)=mpsc::channel(1);
         let mut gate=DependencyGate::default();
-        let frame=|sequence,idr|Arc::new(CompleteFrame{source_generation:0,source_id:0,_permit:None,sequence,codec:VideoCodec::H264,completed_at:Instant::now(),data:vec![0,0,1,9,240,0,0,1,if idr{5}else{1},42].into()});
+        let frame=|sequence,idr|Arc::new(CompleteFrame{source_generation:0,source_id:0,_permit:None,sequence,codec:VideoCodec::H264,completed_at:Instant::now(),is_new:true,data:vec![0,0,1,9,240,0,0,1,if idr{5}else{1},42].into()});
         gate.submit(&tx,frame(1,false));assert!(rx.try_recv().is_err()); // no IDR yet
         gate.submit(&tx,frame(2,true));
         gate.submit(&tx,frame(3,false)); // queue full: P3 lost
@@ -1889,7 +1912,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut gate = DependencyGate::default();
         let frame = |sequence, irap| Arc::new(CompleteFrame { source_generation: 0, source_id: 0, _permit: None, codec: VideoCodec::H265,
-            sequence, completed_at: Instant::now(), data: vec![0,0,1,if irap { 38 } else { 2 },1,42].into() });
+            sequence, completed_at: Instant::now(), is_new: true, data: vec![0,0,1,if irap { 38 } else { 2 },1,42].into() });
         gate.submit(&tx, frame(1, false));
         assert!(rx.try_recv().is_err());
         gate.submit(&tx, frame(2, true));
@@ -1929,6 +1952,55 @@ mod tests {
         assert!(is_independent_frame(&idr));
         assert!(!is_independent_frame(&[0,0,0,1,9,48,0,0,1,1,154]));
     }
+    #[cfg(feature = "inproc-av")]
+    #[test]
+    fn inproc_fallback_needs_a_live_stream_and_a_stable_root() {
+        assert!(inproc_fallback_allowed(true, false, None));
+        // Not an in-process candidate: the FFmpeg child failed for another reason, so retrying is moot.
+        assert!(!inproc_fallback_allowed(false, false, None));
+        // The viewer already dropped the stream.
+        assert!(!inproc_fallback_allowed(true, true, None));
+        // A resized X11 root fails x11grab for every encoder; the stream restarts capture instead.
+        assert!(!inproc_fallback_allowed(true, false, Some((1920, 1080))));
+    }
+    #[cfg(feature = "inproc-av")]
+    #[test]
+    fn inproc_config_tracks_network_fps_and_restores_nominal_rate() {
+        let mut settings = VideoSettings { fps: 60, ..Default::default() };
+        let override_seconds = std::env::var("UU_VIDEO_GOP_SECONDS").ok();
+        for (net_fps, fps) in [(None, 60), (Some(20), 20), (None, 60), (Some(90), 60)] {
+            settings.net_fps = net_fps;
+            for encoder in [Encoder::Cpu, Encoder::Nvenc, Encoder::Vaapi] {
+                let config = inproc_config(&settings, encoder, (1920, 1080), ":0".into(), None);
+                assert_eq!(config.fps, fps);
+                assert_eq!(config.gop, gop_frames_with_override(fps, encoder != Encoder::Cpu, override_seconds.as_deref()) as u32);
+                assert_eq!((config.cpu, config.vaapi), (encoder == Encoder::Cpu, encoder == Encoder::Vaapi));
+                assert_eq!(settings.fps, 60); // The viewer's nominal setting is never rewritten.
+            }
+        }
+    }
+    #[cfg(feature = "inproc-av")]
+    #[test]
+    fn inproc_x264_matches_ffmpeg_effective_rate_control() {
+        use crate::capture_setting::{QUALITY_GENERAL, QUALITY_BLURAY, QUALITY_CUSTOM};
+        for (settings, cap, target, buffer) in [
+            (VideoSettings::default(), 8_000, 6_000, 8_000),
+            (VideoSettings { quality: QUALITY_GENERAL, ..Default::default() }, 2_000, 1_500, 2_000),
+            (VideoSettings { net_kbps: Some(1_500), ..Default::default() }, 1_500, 1_125, 1_500),
+            (VideoSettings { quality: QUALITY_BLURAY, net_kbps: Some(3_000), ..Default::default() }, 3_000, 2_250, 3_000),
+            (VideoSettings { quality: QUALITY_CUSTOM, custom_bps: 0, ..Default::default() }, 8_000, 6_000, 8_000),
+        ] {
+            let rate = inproc_rate_control(&settings, Encoder::Cpu);
+            assert!(rate.abr);
+            assert_eq!((rate.target_bps, rate.max_bps, rate.buffer_bits),
+                (i64::from(target) * 1000, i64::from(cap) * 1000, i64::from(buffer) * 1000));
+            let options = encoder_options(&settings, Encoder::Cpu, "30", None);
+            for (flag, value) in [("-b:v", target), ("-maxrate", cap), ("-bufsize", buffer)] {
+                assert!(options.windows(2).any(|pair| pair[0] == flag && pair[1] == format!("{value}k")));
+            }
+            assert!(!options.iter().any(|arg| arg == "-crf"));
+        }
+    }
 }
 
 
@@ -1937,7 +2009,7 @@ mod screen_frame_tests {
     use super::*;
     #[test]
     fn source_restart_rejects_queued_frames_even_with_same_screen_and_codec() {
-        let frame=CompleteFrame {source_id:0,source_generation:7,codec:VideoCodec::H264,sequence:1,completed_at:Instant::now(),data:vec![].into(),_permit:None};
+        let frame=CompleteFrame {source_id:0,source_generation:7,codec:VideoCodec::H264,sequence:1,completed_at:Instant::now(),data:vec![].into(),is_new:true,_permit:None};
         let mut settings=VideoSettings {source_id:0,source_generation:7,..Default::default()};
         assert!(frame.matches(&settings));
         settings.source_generation=9;assert!(!frame.matches(&settings));
