@@ -24,8 +24,13 @@
 
 启动器图标使用系统主题的符号图标，避免缺少 emoji 字体时显示方框。
 
-Omarchy 4.6 用户可以将 [Papercraft 或 Arcade 图标模板](contrib/omarchy/icons)复制到 `~/.config/omarchy/icons/<图标包>/`（目录名为 `papercraft` 或 `arcade`），再用 `omarchy icons set <图标包>` 刷新。两个启动项共用同一个图标，并随当前配色换色。
-如果旧安装在 `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg` 留下了普通文件，先将它移到备份位置，再把仓库里的[默认图标](packaging/common/desktop/uu-remote-linux.svg)复制到 `~/.config/omarchy/icons/original/`，让 Omarchy 接管原路径并保留 Original 图标。
+Omarchy 4.6 或更新版本可在解压后的发行包或源码目录中运行以下命令，安装或修复启动图标：
+
+```sh
+./contrib/omarchy/install-icons.sh
+```
+
+脚本会补齐 Papercraft、Arcade 和 Original 的启动图标，保留已有的自定义模板。若启动项已有自定义图标，脚本只补齐缺少的变体。通过 `./install.sh` 升级旧版前，可先运行图标脚本来备份现有的发行包图标。备份保存在 `~/.local/state/uu-remote-linux/icon-backups/`（如设置了 `XDG_STATE_HOME`，则使用该目录），渲染失败时会还原。如果当前图标集没有这个应用的图标，可切换至 Papercraft、Arcade 或 Original 后重试。
 
 已登录的图形主机会上报系统壁纸，供官方客户端的设备卡片在未连接时显示背景图（不是桌面窗口截图）。支持 GNOME/Cinnamon、KDE、Xfce 和 Hyprland 下的 Omarchy（自动跟随当前壁纸）；每 60 秒检查一次，内容不变则不重复上传。WebP 壁纸在上传前用 FFmpeg 转成 JPEG。其他桌面可用 `UU_WALLPAPER=/绝对路径/图片.png` 指定 PNG/JPEG/WebP；`UU_WALLPAPER_UPLOAD=0` 关闭。访客和无桌面模式跳过上报。协议依据与限制见 [设备壁纸上报](docs/wallpaper-protocol.md)。
 
@@ -136,7 +141,7 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 原生 Wayland 后端需要合成器提供 `wlr-output-power-management` 才能唤醒已关闭的屏幕；缺少该协议不影响采集和编码。视频启动及运行期间，屏幕保活失败仅记录警告并在下轮重试，不终止视频；实际采集、编码或发送错误仍按原逻辑处理。
 
-原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 显式尝试 dma-buf→GBM CPU 映射（默认关闭，需要运行时 libgbm；可用 `UU_WAYLAND_DMABUF_DEVICE` 指定 render node，默认 `/dev/dri/renderD128`）。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM；virgl VM 中只验证了回退，成功导入/映射和硬件加速均未验证。这不是零拷贝 VAAPI 路径；选择 `UU_VIDEO_ENCODER=vaapi` 时仍由 FFmpeg 上传 CPU 帧。
+原生 Wayland 实验选项：`UU_WAYLAND_PIPELINE=0` 可关闭流水线做对照。`UU_WAYLAND_DMABUF=1` 启用可选的 DMA-BUF 采集，需要运行时 libgbm。`UU_WAYLAND_DMABUF_DEVICE` 可指定渲染节点，默认 `/dev/dri/renderD128`。仅支持显式线性修饰符、单平面 8-bit RGB，失败回退 SHM。FFmpeg 管线通过 GBM 映射读取采集帧，另可启用[进程内 VAAPI](docs/wayland-vaapi.md)直接导入 DMA-BUF。Radeon 680M 已用 Sway 和 Hyprland 虚拟输出验证 H.264 编码及回退。
 首次连接时，桌面会弹窗请求「远程桌面 / 屏幕共享」授权，同意后会记住授权。
 
 ### 多显示器切换（实验性）
@@ -147,9 +152,9 @@ KDE Plasma（KWin）的 Portal 采集在锁屏后仍会继续。主机默认在�
 
 X11 会话默认把所有显示器拼成一张画面。设置 `UU_X11_MULTISCREEN=1` 后，主机按 `xrandr --listmonitors` 列出各个显示器，控制端可选择其中一块，只采集该区域，绝对鼠标坐标加上该屏幕在桌面中的偏移；默认屏幕为主显示器，`UU_X11_OUTPUT` 可指定其他屏幕（如 `HDMI-1`）。显示器布局在主机启动时读取，改动后需重启服务。此模式下控制端的「分辨率」改为缩放画面，不再修改显示模式。实验性：目前只有单元测试与 Xvfb 虚拟显示器实测，尚未经官方客户端实机验收。
 
-切屏复用同一条视频轨道，过渡期间暂停输入，发送新屏首帧后恢复；采集或编码失败、等待首帧超时会请求恢复原屏。Hyprland 通过 `hyprctl` 枚举未旋转的显示器，显示器插拔或布局变化后需重启服务。已在 Omarchy / Hyprland 上用官方手机客户端实测 2560×1440（125%）与 1920×1080（133.33%）双屏切换及点击。
+切屏复用同一条视频轨道，过渡期间暂停输入，发送新屏首帧后恢复；采集或编码失败、等待首帧超时会请求恢复原屏。Hyprland 在每次建立桌面连接时读取显示器清单，连接中也会检查插拔和分辨率、缩放、位置及方向变化。当前显示器拔出时会切到可用屏幕；没有可用屏幕时暂停画面和输入，直到有屏幕恢复。90°/270° 的非正方形竖屏会按旋转后的尺寸采集，绝对鼠标定位与画面对齐。180°、翻转和镜像屏幕暂未支持。已在 Omarchy / Hyprland 上用官方手机客户端实测 2560×1440（125%）与 1920×1080（133.33%）双屏切换及点击。
 
-niri 会话通过 `niri msg --json outputs` 枚举已启用的显示器。普通及 90°/180°/270° 旋转输出仅在 `NIRI_SOCKET` 存在时启用；镜像变换暂不支持。三屏切换、90° 竖屏画面与点击，以及手机向 Codex 输入中文已在 CachyOS + niri 实测。其他合成器继续拒绝旋转输出，保留原有文本输入路径。显示器布局变化后需重启服务。
+niri 会话通过 `niri msg --json outputs` 枚举已启用的显示器。在 `NIRI_SOCKET` 存在时支持普通及 90°/180°/270° 旋转输出；镜像变换暂不支持。三屏切换、90° 竖屏画面与点击，以及手机向 Codex 输入中文已在 CachyOS + niri 实测。niri 显示器布局变化后仍需重启服务。
 
 ## 尚未实现 / 不支持
 
@@ -189,6 +194,8 @@ cd uu-remote-linux-<版本>-x86_64-linux
 ```
 
 脚本把程序和插件装到 `~/.local`，写入用户级 systemd 服务（已有则保留），并检查 FFmpeg（需带 libx264，否则客户端会一直停在「正在传输画面」）。
+安装器会报告磁盘上的版本、默认用户服务中运行的版本（可识别时）和「本机」窗口的进程匹配状态。若提示服务仍在运行升级前的程序，
+请等远控会话结束后执行 `systemctl --user restart uuremote-native.service`。可随时用 `uuremote-server doctor --upgrade-status` 复查。
 在 Omarchy 上升级时，脚本会保留已有的主题图标链接。
 在 Omarchy 上安装或升级同时包含主机和控制端的 tarball 时，应用菜单默认只显示控制端。要打开主机窗口，
 可点控制端的「本机 → 打开主机窗口」，或运行 `uuremote-server show`。安装或升级时加 `--show-host-launcher` 可同时显示两个入口。
@@ -662,6 +669,9 @@ GNOME 与官方 Mac 被控端的双向剪贴板尚未验证通过；此修改不
   `~/.config/uuremote/config.json`（可用 `UU_CONFIG` 另指定），因此**不能用同一身份连接本机上的主机**；控制其他设备不受影响。
 - `uuremote-viewer ui`：启动窗口，列出账号下的设备，可进入桌面、只看模式、文件传输、终端、端口映射、重启/关机、远程协助。
   「全部设备」和「远程协助」中的本机卡片可打开正在运行的主机窗口。被控服务停用时，点「前往设置」可在「安全」里主动启用。
+  「设置 → 安全」也可打开主机窗口，在那里管理是否允许协助、验证方式和验证码。设置中的键盘页列出 SDL 远控窗口的现有快捷键。
+- 「设置 → 网络」默认直连，也可选择使用代理环境变量。此选项保存在配置文件旁的 `viewer-proxy`，应用于控制端的新连接和扫码登录。
+  控制端的命令行与启动窗口都会在启动时读取同一目录的 `env.conf`。实际环境或 `env.conf` 中的 `UU_USE_PROXY` 优先，设置页此时只显示生效的选项。
 - 命令行：`connect DEVICE false - echo legacy [--view-only]`（桌面）、`files DEVICE ls|get|put …`、`terminal DEVICE [SESSION]`、
   `terminal-ui DEVICE NAME`、`portmap DEVICE LOCAL_PORT HOST PORT`（只监听 127.0.0.1）、`power DEVICE reboot|shutdown`、`unbind DEVICE`（从账号删除设备，启动窗口「更多工具」里也有）、
   `assist CONNECT_ID`（验证码从 stdin 读取一行，不能作为参数传入）。`uuremote-viewer --help` 查看全部参数。

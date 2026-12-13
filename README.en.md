@@ -28,8 +28,13 @@
 
 Launcher icons use the system icon theme instead of emoji glyphs, so they do not depend on emoji font coverage.
 
-On Omarchy 4.6, copy the [Papercraft or Arcade icon template](contrib/omarchy/icons) into `~/.config/omarchy/icons/<set>/` (`papercraft` or `arcade`), then run `omarchy icons set <set>`. The host and viewer share the icon and follow the active palette.
-If an earlier user install left a regular file at `~/.local/share/icons/hicolor/scalable/apps/uu-remote-linux.svg`, move it to a backup location and copy the repository's [default icon](packaging/common/desktop/uu-remote-linux.svg) into `~/.config/omarchy/icons/original/` before refreshing the set. Omarchy can then manage the original path and render the default artwork when you select Original.
+On Omarchy 4.6 or later, run this from the extracted release tarball or source tree to install or repair the launcher icons.
+
+```sh
+./contrib/omarchy/install-icons.sh
+```
+
+The helper adds missing icons for Papercraft, Arcade and Original and keeps custom templates. If the launcher already uses custom artwork directly, the helper only adds missing variants. Run the helper before upgrading with `./install.sh` to back up the existing packaged icon. The backup lives in `~/.local/state/uu-remote-linux/icon-backups/` (under `XDG_STATE_HOME` when set) and is restored if rendering fails. If your current set has no icon for this app, select Papercraft, Arcade or Original and run the helper again.
 
 Signed-in graphical hosts report the system wallpaper for disconnected device cards in official clients
 (no desktop-window screenshot). GNOME/Cinnamon, KDE, Xfce and Omarchy on Hyprland are supported (following the current wallpaper); checks run every 60 seconds
@@ -152,12 +157,12 @@ Locked black video requires FFmpeg's libx264/libx265 encoder for the negotiated 
 The native Wayland backend needs `wlr-output-power-management` from the compositor to wake a turned-off screen; without it only wake is unavailable — capture and encoding are unaffected. Display-wake failures at video startup or during streaming are logged and retried at the next interval without ending the video stream; capture, encoder and send errors retain their existing handling.
 
 Native Wayland experiments: `UU_WAYLAND_PIPELINE=0` disables pipelining for comparison.
-`UU_WAYLAND_DMABUF=1` explicitly tries dma-buf → GBM CPU mapping (off by default;
-requires runtime libgbm; `UU_WAYLAND_DMABUF_DEVICE` overrides `/dev/dri/renderD128`).
-Only single-plane 8-bit RGB with an advertised linear modifier is supported;
-failure falls back to SHM. The virgl VM verified fallback only: successful import,
-mapping and hardware acceleration remain unverified. This is not zero-copy VAAPI;
-`UU_VIDEO_ENCODER=vaapi` still uploads CPU frames through FFmpeg.
+`UU_WAYLAND_DMABUF=1` enables optional DMA-BUF capture with runtime libgbm.
+`UU_WAYLAND_DMABUF_DEVICE` overrides `/dev/dri/renderD128`. The capture supports
+single-plane 8-bit RGB with an advertised linear modifier and falls back to SHM
+on failure. The FFmpeg pipeline maps captured DMA-BUFs through GBM. The optional
+[in-process VAAPI path](docs/wayland-vaapi.md) imports them directly. H.264 encoding
+and fallback were verified on a Radeon 680M using Sway and a Hyprland virtual output.
 
 ### Monitor switching (experimental)
 
@@ -167,9 +172,9 @@ Set `UU_WAYLAND_MULTISCREEN=1` to select physical monitors from the phone client
 
 X11 sessions send all monitors as one combined picture by default. With `UU_X11_MULTISCREEN=1` the host lists the monitors from `xrandr --listmonitors`; the viewer selects one, only that region is captured, and absolute pointer positions are offset to that monitor. The primary monitor is the default; `UU_X11_OUTPUT` picks another (e.g. `HDMI-1`). The layout is read when the host starts; restart the service after changing it. In this mode the viewer's resolution setting scales the stream instead of changing the display mode. Experimental: unit tests and Xvfb virtual monitors only, not yet accepted with the official clients.
 
-Switching reuses one video track and pauses input until the new source sends a frame. Capture/encoder failure or a first-frame timeout requests restoration of the previous source. The inventory uses `hyprctl` and supports unrotated outputs; restart the host after monitor hotplug or layout changes. Phone-side switching and clicks were tested on Omarchy / Hyprland with 2560×1440 at 125% and 1920×1080 at 133.33%.
+Switching reuses one video track and pauses input until the new source sends a frame. Capture/encoder failure or a first-frame timeout requests restoration of the previous source. On Hyprland the host reads the output list at each connection and checks for hotplug, resolution, scale, position and rotation changes during the session. If the current output disappears, it switches to an available one. If no output is available, video and input pause until one returns. Non-square 90° and 270° portrait outputs use the rotated video size and matching absolute pointer coordinates. Upside-down, flipped and mirrored outputs are currently unsupported. Phone-side switching and clicks were tested on Omarchy / Hyprland with 2560×1440 at 125% and 1920×1080 at 133.33%.
 
-On niri, `niri msg --json outputs` enumerates enabled monitors. Normal and 90/180/270-degree capture and pointer transforms are enabled only with `NIRI_SOCKET`; reflected transforms are excluded. Three-output switching, 90-degree portrait capture/click alignment, and mobile Chinese input into Codex were hardware-tested on CachyOS + niri. Other compositors retain their existing text path and reject rotated outputs. Restart after layout changes. The temporary printable-key text keyboard is niri-only; the Hyprland fast path and pristine-keymap restoration are unchanged.
+On niri, `niri msg --json outputs` enumerates enabled monitors. With `NIRI_SOCKET`, niri supports normal and 90/180/270-degree capture and pointer transforms; reflected transforms are excluded. Three-output switching, 90-degree portrait capture/click alignment, and mobile Chinese input into Codex were hardware-tested on CachyOS + niri. Restart the service after changing the display layout on niri. The temporary printable-key text keyboard is niri-only; the Hyprland fast path and pristine-keymap restoration are unchanged.
 
 ## Not implemented / not supported
 
@@ -211,6 +216,9 @@ cd uu-remote-linux-<version>-x86_64-linux
 The script installs the binaries and plugins under `~/.local`, writes the systemd user unit (an existing one is kept) and checks
 FFmpeg with libx264 (without it the viewer stays on 正在传输画面). A missing FFmpeg is installed through sudo with apt or pacman;
 Fedora needs RPM Fusion and openSUSE needs Packman first, and the script only prints the command instead of adding third-party repositories.
+The installer reports the installed version, the version running in the default user service when known, and the process match for
+opening the host window from **This device**. If the service is still running the previous executable, finish any remote sessions and
+then run `systemctl --user restart uuremote-native.service`. Run `uuremote-server doctor --upgrade-status` to check again.
 On Omarchy, upgrades preserve an existing theme-managed launcher icon link.
 When an Omarchy tarball install or upgrade includes both the host and viewer, the app menu shows the viewer by default.
 Open the host window from **This device → Open host window** in the viewer or run `uuremote-server show`.
@@ -760,6 +768,11 @@ GNOME-to-official-Mac bidirectional clipboard synchronization is still unverifie
   machine with the same identity**; other devices are fine.
 - `uuremote-viewer ui`: launcher listing your devices: desktop, view-only, files, terminal, port mapping, reboot/shutdown, assistance.
   The This device card in All devices and Remote assistance opens the running host window. If the host service is stopped, Open settings takes you to the opt-in switch under Security.
+  **Settings → Security** can also open the host window, where you manage assistance permissions, verification method, and codes.
+  The Keyboard tab lists shortcuts available in SDL desktop sessions.
+- **Settings → Network** defaults to direct connections and can opt into proxy environment variables. The choice is saved in `viewer-proxy`
+  beside the config and applies to new viewer connections and QR sign-in. Both the viewer CLI and the launcher read `env.conf` from the
+  same directory on startup. `UU_USE_PROXY` in the process environment or `env.conf` takes precedence and makes the GUI choice read-only.
 - CLI: `connect DEVICE false - echo legacy [--view-only]` (desktop), `files DEVICE ls|get|put …`, `terminal DEVICE [SESSION]`,
   `terminal-ui DEVICE NAME`, `portmap DEVICE LOCAL_PORT HOST PORT` (listens on 127.0.0.1 only), `power DEVICE reboot|shutdown`, `unbind DEVICE` (remove a device from the account; also under "More tools" in the launcher),
   `assist CONNECT_ID` (the code is read from one stdin line, never an argument). See `uuremote-viewer --help`.
