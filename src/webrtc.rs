@@ -84,13 +84,17 @@ pub struct DesktopRole {
     /// Capture reinitialized at promotion; the peer's own capture was unavailable when offered.
     screen: std::sync::Mutex<Option<Arc<ScreenCapture>>>,
     /// One session tracker per peer follows every promotion and demotion.
-    tracking: std::sync::atomic::AtomicBool,
+    tracking: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    begin_ready: tokio::sync::watch::Sender<bool>,
+    connection: tokio::sync::watch::Sender<RTCPeerConnectionState>,
     request: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 impl DesktopRole {
     fn new(desktop: bool) -> Self {
         Self { active: tokio::sync::watch::channel(desktop).0, input: Default::default(), control: Default::default(),
-            stream: Default::default(), stream_task: Default::default(), screen: Default::default(), tracking: Default::default(), request: Default::default() }
+            stream: Default::default(), stream_task: Default::default(), screen: Default::default(), tracking: Default::default(),
+            begin_ready: tokio::sync::watch::channel(false).0,
+            connection: tokio::sync::watch::channel(RTCPeerConnectionState::New).0, request: Default::default() }
     }
     pub fn is_desktop(&self) -> bool { *self.active.borrow() }
     /// A promoted peer whose video ended on its own (capture failed while locked or off, #114);
@@ -132,6 +136,7 @@ struct DesktopStream {
     chroma_sync: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     control_sequence: Arc<std::sync::atomic::AtomicU64>,
     reload_at_session: u64,
+    begin_ready: tokio::sync::watch::Receiver<bool>,
 }
 
 pub struct WebRtcSession {
@@ -146,32 +151,159 @@ pub struct WebRtcSession {
     actions: Arc<crate::system_actions::PeerActions>,
 }
 
+impl Drop for WebRtcSession {
+    fn drop(&mut self) {
+        // The server can cancel signaling while a removed peer is still closing.
+        self.role.connection.send_replace(RTCPeerConnectionState::Closed);
+    }
+}
+
+fn desktop_trackers() -> &'static tokio::sync::watch::Sender<usize> {
+    static TRACKERS: std::sync::OnceLock<tokio::sync::watch::Sender<usize>> = std::sync::OnceLock::new();
+    TRACKERS.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+struct DesktopTracker;
+impl DesktopTracker {
+    fn new() -> Self {
+        desktop_trackers().send_modify(|count| *count += 1);
+        Self
+    }
+}
+impl Drop for DesktopTracker {
+    fn drop(&mut self) {
+        desktop_trackers().send_modify(|count| *count -= 1);
+    }
+}
+
+pub(crate) async fn wait_for_desktop_trackers() {
+    // A signaling branch can be cancelled after it removed a peer from the room map.
+    // Wait for the removed peer to enqueue its cleanup before draining the hook queue.
+    let _ = desktop_trackers().subscribe().wait_for(|count| *count == 0).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn shutdown_waits_for_a_removed_desktop_tracker() {
+    let tracker = DesktopTracker::new();
+    let (finish, removed_peer) = tokio::sync::oneshot::channel();
+    let accounting = tokio::spawn(async move {
+        let _ = removed_peer.await;
+        let hook_tail = crate::session_hooks::enqueue(None, async {});
+        drop(tracker);
+        hook_tail
+    });
+    let mut shutdown = std::pin::pin!(wait_for_desktop_trackers());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    finish.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), shutdown).await.unwrap();
+    crate::session_hooks::wait(Some(accounting.await.unwrap())).await;
+}
+
+fn desktop_connection_ended(state: RTCPeerConnectionState) -> bool {
+    matches!(state, RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed)
+}
+
+/// Returns true on peer close and false on demotion, including while begin hooks are pending.
+async fn track_desktop_activity(
+    begin: Option<crate::session_hooks::Completion>,
+    end: impl std::future::Future<Output = bool>,
+    begin_ready: &tokio::sync::watch::Sender<bool>,
+) -> bool {
+    tokio::pin!(end);
+    // Reuse the same waiter after opening the gate. A demotion observed before
+    // then ends this activation even if the peer has become the desktop again.
+    tokio::select! {
+        biased;
+        terminal = &mut end => terminal,
+        _ = crate::session_hooks::wait(begin) => {
+            begin_ready.send_replace(true);
+            end.await
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn repromotion_can_open_video_after_a_pending_begin_was_demoted() {
+    let (connection, mut states) = tokio::sync::watch::channel(RTCPeerConnectionState::Connected);
+    let (role, mut active) = tokio::sync::watch::channel(true);
+    let (begin_ready, mut readiness) = tokio::sync::watch::channel(false);
+
+    let (old_begin, old_done) = tokio::sync::watch::channel(());
+    {
+        let demoted = async {
+            active.wait_for(|desktop| !*desktop).await.unwrap();
+            role.send_replace(true); // Re-promotion before the tracker handles cancellation.
+            false
+        };
+        let activity = track_desktop_activity(Some(old_done), demoted, &begin_ready);
+        tokio::pin!(activity);
+        assert!(futures_util::poll!(&mut activity).is_pending());
+        role.send_replace(false);
+        assert!(!activity.await);
+    }
+    assert!(!*readiness.borrow_and_update());
+    assert!(*role.borrow());
+
+    let (new_begin, new_done) = tokio::sync::watch::channel(());
+    let closed = async {
+        states.wait_for(|state| desktop_connection_ended(*state)).await.unwrap();
+        true
+    };
+    let activity = track_desktop_activity(Some(new_done), closed, &begin_ready);
+    tokio::pin!(activity);
+    drop(old_begin);
+    assert!(futures_util::poll!(&mut activity).is_pending());
+    assert!(!*readiness.borrow_and_update());
+    drop(new_begin);
+    assert!(futures_util::poll!(&mut activity).is_pending());
+    assert!(*readiness.borrow_and_update());
+    connection.send_replace(RTCPeerConnectionState::Closed);
+    assert!(activity.await);
+}
+
 /// Counts a desktop session once it is connected (a failed offer is not a session), while the
 /// peer is the desktop. Started once per peer, so a quick demote and re-promote cannot end the
 /// count of a session that is still streaming.
-fn track_session(end_pc: Arc<RTCPeerConnection>, actions: Arc<crate::system_actions::PeerActions>, role: &DesktopRole) {
-    if role.tracking.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
-    let active = role.active.subscribe();
-    tokio::spawn(async move {
-        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
+fn track_session(actions: Arc<crate::system_actions::PeerActions>, role: &DesktopRole) {
+    let mut tracking = role.tracking.lock().unwrap();
+    if tracking.is_some() { return; }
+    let mut active = role.active.subscribe();
+    let mut connection = role.connection.subscribe();
+    let begin_ready = role.begin_ready.clone();
+    let tracker = DesktopTracker::new();
+    *tracking = Some(tokio::spawn(async move {
+        let _tracker = tracker;
         loop {
-            while end_pc.connection_state() != State::Connected || !*active.borrow() {
-                if matches!(end_pc.connection_state(), State::Closed | State::Failed) { return; }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            loop {
+                let state = *connection.borrow_and_update();
+                let desktop = *active.borrow_and_update();
+                if desktop_connection_ended(state) { return; }
+                if state == RTCPeerConnectionState::Connected && desktop { break; }
+                tokio::select! {
+                    result = connection.changed() => if result.is_err() { return; },
+                    result = active.changed() => if result.is_err() { return; },
+                }
             }
             let starting = actions.clone();
-            let _ = tokio::task::spawn_blocking(move || starting.session_started()).await;
-            while !matches!(end_pc.connection_state(), State::Closed | State::Failed) && *active.borrow() {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            let closed = matches!(end_pc.connection_state(), State::Closed | State::Failed);
+            let begin = tokio::task::spawn_blocking(move || starting.session_started()).await.ok().flatten();
+            let end = async {
+                tokio::select! {
+                    biased;
+                    _ = connection.wait_for(|state| desktop_connection_ended(*state)) => true,
+                    _ = active.wait_for(|desktop| !*desktop) => false,
+                }
+            };
+            let terminal = track_desktop_activity(begin, end, &begin_ready).await;
+            begin_ready.send_replace(false);
             let ending = actions.clone();
             let _ = tokio::task::spawn_blocking(move || ending.session_ended()).await;
             // Strokes belong to the viewer that drew them: never leave them on the host screen.
             crate::annotation::reset(crate::annotation::owner(&actions));
-            if closed { return; }
+            if terminal { return; }
         }
-    });
+    }));
 }
 
 type EchoReplay = (Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>);
@@ -436,10 +568,11 @@ fn replay_clipboard_echo(channel: Arc<RTCDataChannel>, sequence: Arc<std::sync::
 
 fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInputSession,
     settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,
-    restore:Option<crate::capture_setting::VideoSettings>) -> Result<Option<(usize,u64)>,String> {
+    restore:Option<crate::capture_setting::VideoSettings>) -> Result<Option<((usize,u64), Option<crate::wayland::ManualSwitchGuard>)>,String> {
     let mut target=None;
     crate::wayland::select_for(id, expected, owner, || {
         let (source_id,source_generation)=crate::wayland::selection();
+        let guard=restore.is_none().then(||crate::wayland::hold_manual_switch((source_id,source_generation)));
         settings.send_modify(|s| {
             // The feedback loop owns net_kbps/net_fps; a rollback of
             // the switch must not replay its snapshot over them.
@@ -447,19 +580,19 @@ fn switch_screen(id:usize, expected:(usize,u64), owner:&crate::input::DesktopInp
             if let Some(previous)=restore {*s=previous;s.net_kbps=net_kbps;s.net_fps=net_fps;} else {s.output=None;}
             s.source_id=source_id;s.source_generation=source_generation;
         });
-        target=Some((source_id,source_generation));
+        target=Some(((source_id,source_generation), guard));
     })?;
     Ok(target)
 }
 
-async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
+async fn watch_wayland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input::DesktopInputSession>,
     settings:Arc<tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>>,
     sequence:Arc<std::sync::atomic::AtomicU64>,
     mut refresh:tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>) {
     use crate::wayland::TopologyChange;
-    let mut interval=tokio::time::interval(crate::wayland::HYPRLAND_MONITOR_POLL);
+    let mut interval=tokio::time::interval(crate::wayland::WAYLAND_MONITOR_POLL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut screens_pending,mut source_pending)=(false,false);
+    let (mut screens_pending,mut source_pending,mut send_warned)=(false,false,false);
     loop {
         let reply=tokio::select! {
             _=interval.tick()=>None,
@@ -470,20 +603,24 @@ async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input
             let owner=owner.clone();
             let settings=settings.clone();
             move || {
-                let outputs=crate::wayland::query_hyprland().ok()?;
+                let queried=crate::wayland::query_live();
+                let queried_ok=queried.is_ok();
                 let mut update=None;
                 owner.with_current(|| {
-                    let change=crate::wayland::refresh_hyprland(outputs,||owner.release_input(),false);
+                    let change=match queried {
+                        Ok(outputs)=>crate::wayland::refresh_live(outputs,||owner.release_input(),false),
+                        Err(_)=>crate::wayland::recover_or_invalidate_live(||owner.release_input()),
+                    };
                     if let TopologyChange::Source {reset_resolution}=change {
-                        sync_hyprland_source(&settings,reset_resolution);
+                        sync_live_source(&settings,reset_resolution);
                     }
                     update=Some(change);
                 });
-                update
+                (update, queried_ok)
             }
         }).await;
-        let Ok(update)=update else {return;};
-        if let (Some(reply),Some(_))=(reply,update) {let _=reply.send(());}
+        let Ok((update, queried_ok))=update else {return;};
+        if let (Some(reply),Some(_),true)=(reply,update,queried_ok) {let _=reply.send(());}
         let update=update.unwrap_or(TopologyChange::Unchanged);
         screens_pending |= update!=TopologyChange::Unchanged;
         source_pending |= matches!(update,TopologyChange::Source {..});
@@ -501,15 +638,26 @@ async fn watch_hyprland(role:std::sync::Weak<DesktopRole>,owner:Arc<crate::input
         let sources=crate::capture_setting::screen_sources(next(),timestamp,size,current.output,"Linux desktop").ok();
         let capture=source_pending.then(||crate::initialization::encode_capture_change(next(),timestamp,0,current.source_id as i32,"Linux desktop").ok()).flatten();
         let sync=source_pending.then(||crate::initialization::envelope(next(),timestamp,25,&crate::capture_setting::sync_payload(&current,size)));
+        let mut sent=true;
         for message in [sources,capture,sync].into_iter().flatten() {
-            if channel.send(&bytes::Bytes::from(message)).await.is_err() {return;}
+            if channel.send(&bytes::Bytes::from(message)).await.is_err() {
+                if !send_warned {
+                    log::warn!("Wayland topology notification send failed; keeping monitor polling alive");
+                    send_warned=true;
+                }
+                sent=false;
+                break;
+            }
         }
-        screens_pending=false;
-        source_pending=false;
+        if sent {
+            screens_pending=false;
+            source_pending=false;
+            send_warned=false;
+        }
     }
 }
 
-fn sync_hyprland_source(settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,reset_resolution:bool) {
+fn sync_live_source(settings:&tokio::sync::watch::Sender<crate::capture_setting::VideoSettings>,reset_resolution:bool) {
     let (id,generation)=crate::wayland::selection();
     settings.send_if_modified(|s| {
         if (s.source_id,s.source_generation)==(id,generation) {return false;}
@@ -527,12 +675,19 @@ impl DesktopStream {
         let mut active=role.active.subscribe();
         let role=Arc::downgrade(role);
         let DesktopStream { track: video_track, portal_desktop, capture_size, capture_display, portal,
-            settings_rx, settings, idr_request, selection, chroma_sync, control_sequence, reload_at_session, .. } = self;
+            settings_rx, settings, idr_request, selection, chroma_sync, control_sequence, reload_at_session, mut begin_ready, .. } = self;
         let (capture_size, capture_display, portal) = screen.map_or((capture_size, capture_display, portal),
             |screen| ((screen.width, screen.height), screen.display.clone(), screen.portal.clone()));
         Some(tokio::spawn(async move { tokio::select! {
             _ = active.wait_for(|active| !*active) => log::info!("Live desktop stream stopped: a newer desktop took over"),
             _ = async move {
+            while !*begin_ready.borrow_and_update() {
+                if crate::video::transport_closed(&streaming_pc) { return; }
+                tokio::select! {
+                    changed = begin_ready.changed() => if changed.is_err() { return; },
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+                }
+            }
             let screen = if let Some(desktop) = portal_desktop {
                 if let Err(error) = crate::locked_video::run(&streaming_pc, &video_track, &desktop, selection).await {
                     log::warn!("Locked desktop video unavailable: {error}");
@@ -558,12 +713,12 @@ impl DesktopStream {
             }
             let state_pc = streaming_pc.clone();
             let (refresh_output, refresh_requests)=
-                (capture_display=="wayland:native" && crate::wayland::live_hyprland() && owner.is_some())
+                (capture_display=="wayland:native" && crate::wayland::live_outputs() && owner.is_some())
                     .then(||tokio::sync::mpsc::channel(1)).unzip();
             let watcher=async {
                 if let (Some(owner),Some(requests))=(owner,refresh_requests) {
-                    owner.with_current(||sync_hyprland_source(&settings,true));
-                    watch_hyprland(role,owner,settings.clone(),control_sequence,requests).await;
+                    owner.with_current(||sync_live_source(&settings,true));
+                    watch_wayland(role,owner,settings.clone(),control_sequence,requests).await;
                 }
                 std::future::pending::<()>().await;
             };
@@ -591,6 +746,7 @@ impl WebRtcSession {
         transport:crate::session_ice::SessionIce,
         portal_desktop: Option<Arc<crate::desktop_session::PortalDesktop>>,
         controller: crate::input::Controller,
+        session_kind: crate::session_hooks::SessionKind,
     ) -> Result<Self, String> {
         let mut m = MediaEngine::default();
         m.register_default_codecs()
@@ -705,6 +861,11 @@ impl WebRtcSession {
         let notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connected_selection = video_selection;
         pc.on_peer_connection_state_change(Box::new(move |state| {
+            connection_role.connection.send_if_modified(|current| {
+                if *current == RTCPeerConnectionState::Closed || *current == state { return false; }
+                *current = state;
+                true
+            });
             let ctx = connected_context.clone();
             let input=connection_role.input();
             let sig = connected_signal.clone();
@@ -849,10 +1010,10 @@ impl WebRtcSession {
         let capture_size = (capture.width, capture.height);
         let capture_display = capture.display.clone();
         // Per-connection mute / lock-after-session settings (安全 menu).
-        let peer_actions = Arc::new(crate::system_actions::PeerActions::default());
+        let peer_actions = Arc::new(crate::system_actions::PeerActions::new(session_kind));
         let session_actions = peer_actions.clone();
         let desktop_sound = desktop && crate::audio::enabled();
-        if desktop && !cfg!(test) { track_session(pc.clone(), peer_actions.clone(), &role); }
+        if desktop && !cfg!(test) { track_session(peer_actions.clone(), &role); }
         // Live encoder switch (SIGUSR2) sends CaptureSettingSync when chroma is downgraded.
         let (chroma_sync_tx, chroma_sync_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let chroma_sync_rx = Arc::new(std::sync::Mutex::new((!cfg!(test)).then_some(chroma_sync_rx)));
@@ -864,6 +1025,7 @@ impl WebRtcSession {
             capture_size, capture_display, portal: capture.portal.clone(), settings_rx: video_settings_rx,
             settings: video_settings.clone(), idr_request, selection: video_selection,
             chroma_sync: (!cfg!(test)).then_some(chroma_sync_tx), control_sequence:control_sequence.clone(), reload_at_session,
+            begin_ready: role.begin_ready.subscribe(),
         };
         drop(streaming_pc);
         if cfg!(test) { drop(stream); }
@@ -1120,14 +1282,21 @@ impl WebRtcSession {
                             };
                             let source_before=crate::wayland::selection();
                             let settings_before=*settings.borrow();
+                            let display_dependent=crate::capture_setting::is_display_dependent_rpc(&request);
                             let mut switched=None;
-                            if desktop && !crate::wayland::outputs().is_empty() {
-                                if let Some(id)=crate::wayland::requested_output(&request) {
-                                    // A legacy settings request may omit screen_id (protobuf's default is zero).
-                                    // While connector 0 is disconnected, keep applying those requests to the live source.
-                                    let connected=crate::wayland::source(id).is_some();
-                                    if !connected && (id!=0 || !crate::wayland::live_hyprland()) {reject("Unknown screen");continue;}
-                                    if connected && id!=source_before.0 {
+                            if desktop {
+                                let decision=crate::wayland::resolve_output_target(
+                                    crate::wayland::live_outputs(),
+                                    !crate::wayland::outputs().is_empty(),
+                                    display_dependent,
+                                    source_before.0,
+                                    crate::wayland::requested_output(&request),
+                                    |id|crate::wayland::source(id).is_some(),
+                                );
+                                match decision {
+                                    crate::wayland::OutputTargetDecision::KeepCurrent => {}
+                                    crate::wayland::OutputTargetDecision::Reject(reason) => {reject(reason.message());continue;}
+                                    crate::wayland::OutputTargetDecision::Switch(id) => {
                                         let Some(owner)=switch_owner.clone() else {continue;};
                                         let settings=settings.clone();
                                         match tokio::task::spawn_blocking(move || switch_screen(id, source_before, &owner, &settings, None)).await {
@@ -1172,7 +1341,10 @@ impl WebRtcSession {
                                 active_screen.portal.as_ref().map_or((active_screen.width, active_screen.height), |p| p.size())
                             } else { (1920, 1080) };
                             let input_size=crate::wayland::input_size(input_size);
-                            if let Some(target)=switched {
+                            let expected_selection=switched.as_ref().map_or(source_before, |(target, _)| *target);
+                            let mut _manual_guard=None;
+                            if let Some((target, guard))=switched {
+                                _manual_guard=guard;
                                 let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(10);
                                 while crate::wayland::selection()==target && !crate::wayland::input_ready()
                                     && !crate::wayland::switch_failed() && tokio::time::Instant::now()<deadline {
@@ -1221,18 +1393,35 @@ impl WebRtcSession {
                                     None => None,
                                 }
                             } else { None };
-                            let input_size = resized.unwrap_or(input_size);
+                            let mut applied_size = resized.unwrap_or(input_size);
+                            let live_wayland = desktop && crate::wayland::live_outputs();
                             let before = *settings.borrow();
                             let output_before = before.output;
                             let revision = track.revision();
-                            let apply=|| crate::capture_setting::handle_rpc_for(
-                                &rpc_fields, &settings, input_size,
-                                track.supports(crate::capture_setting::VideoCodec::H264),
-                                track.supports(crate::capture_setting::VideoCodec::H265), capture_selection);
-                            let response=if let Some(owner)=&switch_owner {
-                                let mut response=None;owner.with_current(||response=apply());response
-                            } else {apply()};
-                            let Some(response)=response else {continue;};
+                            let mut apply_error: Option<&'static str> = None;
+                            let mut apply = || {
+                                let current_sel = crate::wayland::selection();
+                                let current_out = crate::wayland::source(current_sel.0).map(|o| (o.width, o.height));
+                                match crate::wayland::validate_live_apply(live_wayland, display_dependent, expected_selection, current_sel, current_out) {
+                                    Ok(Some(size)) => applied_size = size,
+                                    Ok(None) => {}
+                                    Err(err) => { apply_error = Some(err.message()); return None; }
+                                }
+                                crate::capture_setting::handle_rpc_for(
+                                    &rpc_fields, &settings, applied_size,
+                                    track.supports(crate::capture_setting::VideoCodec::H264),
+                                    track.supports(crate::capture_setting::VideoCodec::H265), capture_selection)
+                            };
+                            let response = if let Some(owner) = &switch_owner {
+                                let mut response = None; owner.with_current(|| response = apply()); response
+                            } else { apply() };
+                            if let Some(reason) = apply_error { reject(reason); continue; }
+                            let Some(response) = response else { continue; };
+                            let input_size = applied_size;
+                            // The manual screen switch and setting commit are complete; release the
+                            // retry guard before waiting for codec application so automatic capture
+                            // recovery is not blocked during a 10 s codec-switch wait.
+                            drop(_manual_guard);
                             // Restart capture even when the encoded settings are unchanged (native size, no scaling).
                             if resized.is_some() { settings.send_modify(|s| s.source_generation = s.source_generation.wrapping_add(1)); }
                             let codec_changed = settings.borrow().codec != before.codec;
@@ -1244,14 +1433,21 @@ impl WebRtcSession {
                                 .unwrap_or_default().as_secs();
                             let next = || sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let _ = response_tx.send(crate::initialization::envelope(next(), timestamp, 22, &response));
+                            // While live topology is suspended, monitor-independent RPCs (FPS/quality)
+                            // still reply and persist settings, but must not broadcast stale monitor sizes.
+                            if live_wayland && crate::wayland::outputs().is_empty() { continue; }
                             let current = *settings.borrow();
+                            let sync_size = if live_wayland && !display_dependent {
+                                let Some(output) = crate::wayland::source(current.source_id) else { continue; };
+                                (output.width, output.height)
+                            } else { input_size };
                             if current.output != output_before || resized.is_some() {
-                                match crate::capture_setting::screen_sources(next(), timestamp, input_size, current.output, "Linux desktop") {
+                                match crate::capture_setting::screen_sources(next(), timestamp, sync_size, current.output, "Linux desktop") {
                                     Ok(screens) => { let _ = response_tx.send(screens); }
                                     Err(error) => log::warn!("Screen sources update failed: {}", error),
                                 }
                             }
-                            let sync = crate::capture_setting::sync_payload(&current, input_size);
+                            let sync = crate::capture_setting::sync_payload(&current, sync_size);
                             let _ = response_tx.send(crate::initialization::envelope(next(), timestamp, 25, &sync));
                         }
                     });
@@ -1706,7 +1902,8 @@ impl WebRtcSession {
                             if crate::terminal::is_frame(&msg.data) { term.handle(&msg.data); return; }
                         }
                         if matches!(channel_name.as_str(),"CONTROL_DATA_CHANNEL"|"TEXT_DATA_CHANNEL")
-                            && (is_capture_setting_message(&msg.data) || (!crate::wayland::outputs().is_empty() && crate::wayland::requested_output(&msg.data).is_some())) {
+                            && (is_capture_setting_message(&msg.data)
+                                || ((!crate::wayland::outputs().is_empty() || crate::wayland::live_outputs()) && crate::wayland::requested_output(&msg.data).is_some())) {
                             // Back-pressure like the old inline handler instead of dropping the latest setting.
                             if capture_requests.send(msg.data.to_vec()).await.is_err() {
                                 log::warn!("Capture setting queue closed; request dropped");
@@ -2197,12 +2394,19 @@ impl WebRtcSession {
         let task = stream.and_then(|stream| stream.spawn(self.role.screen.lock().unwrap().clone(), &self.role));
         if let Some(old) = std::mem::replace(&mut *self.role.stream_task.lock().unwrap(), task) { old.abort(); }
         if restart { log::info!("Desktop video restarted on a tool connection after its stream ended"); return; }
-        if !cfg!(test) { track_session(self.pc.clone(), self.actions.clone(), &self.role); }
+        if !cfg!(test) { track_session(self.actions.clone(), &self.role); }
         log::info!("Desktop started on an existing tool connection");
     }
 
     /// The capture this peer's desktop uses: its own, or the one reinitialized at promotion.
     pub fn desktop_capture(&self) -> Arc<ScreenCapture> { self.role.screen_or(&self.capture) }
+
+    pub async fn wait_for_desktop_end(&self) {
+        // PeerConnection::close can time out before its state callback runs.
+        self.role.connection.send_replace(RTCPeerConnectionState::Closed);
+        let tracking = self.role.tracking.lock().unwrap().take();
+        if let Some(task) = tracking { let _ = task.await; }
+    }
 
     /// A newer desktop took over a promoted tool peer: stop its video, input and session count,
     /// keep the connection's tools. capture_desktop on it promotes it again.
